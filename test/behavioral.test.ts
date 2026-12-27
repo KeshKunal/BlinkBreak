@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { MINUTE_MS, createDefaultTimer } from "../src/shared/defaults";
-import { ABSENCE_THRESHOLD_MS, MAX_DEFERRAL_MS, PAUSE_CONFIRMATION_MS } from "../src/shared/heuristics";
+import {
+  DEFAULT_SETTINGS as BASE_SETTINGS,
+  MINUTE_MS,
+  createDefaultTimer,
+} from "../src/shared/defaults";
+import {
+  ABSENCE_THRESHOLD_MS,
+  MAX_DEFERRAL_MS,
+  PAUSE_CONFIRMATION_MS,
+} from "../src/shared/heuristics";
 import { detectPresence } from "../src/shared/presence-detector";
 import { assessInterruption } from "../src/background/interruption-engine";
 import { recoverTimer } from "../src/background/timer-engine";
@@ -8,6 +16,7 @@ import type { ActivitySnapshot, UserSettings } from "../src/shared/types";
 import { detectContext } from "../src/shared/context-detector";
 
 const DEFAULT_SETTINGS: UserSettings = {
+  ...BASE_SETTINGS,
   breakIntervalMinutes: 15,
   breakDurationSeconds: 20,
   smartInterruptionEnabled: true,
@@ -66,7 +75,7 @@ describe("Behavioral Hardening Rules", () => {
     const snapshot = createSnapshot({
       lastInteractionAt: now - PAUSE_CONFIRMATION_MS, // Natural pause achieved
       lastKeyboardAt: now - PAUSE_CONFIRMATION_MS,
-      keyboardEventsIn30Seconds: 0, 
+      keyboardEventsIn30Seconds: 0,
     });
 
     const decision = assessInterruption(
@@ -87,8 +96,13 @@ describe("Behavioral Hardening Rules", () => {
     const snapshot = createSnapshot({
       workType: "meeting", // High priority context
     });
-    
-    const context = detectContext(snapshot, "https://meet.google.com/abc", "evaluating", "injectable");
+
+    const context = detectContext(
+      snapshot,
+      "https://meet.google.com/abc",
+      "evaluating",
+      "injectable",
+    );
 
     const decision = assessInterruption(
       {
@@ -132,24 +146,28 @@ describe("Behavioral Hardening Rules", () => {
     const now = Date.now();
     // No interaction for 11 minutes
     const lastInteractionAt = now - ABSENCE_THRESHOLD_MS - MINUTE_MS;
-    
+
     // Normal case (not visible)
     const snapshotNotVisible = createSnapshot({
       lastInteractionAt,
       pageVisible: false,
       windowFocused: false,
     });
-    
-    expect(detectPresence(now, now - 11 * MINUTE_MS, now - 11 * MINUTE_MS, snapshotNotVisible)).toBe("absent");
-    
+
+    expect(
+      detectPresence(now, now - 11 * MINUTE_MS, now - 11 * MINUTE_MS, snapshotNotVisible),
+    ).toBe("absent");
+
     // Passive reading case
     const snapshotReading = createSnapshot({
       lastInteractionAt,
       pageVisible: true,
       windowFocused: true,
     });
-    
-    expect(detectPresence(now, now - 11 * MINUTE_MS, now - 11 * MINUTE_MS, snapshotReading)).toBe("present");
+
+    expect(detectPresence(now, now - 11 * MINUTE_MS, now - 11 * MINUTE_MS, snapshotReading)).toBe(
+      "present",
+    );
   });
 
   it("return from 35 min absence → short grace", () => {
@@ -160,10 +178,10 @@ describe("Behavioral Hardening Rules", () => {
     state.exposureAccumulatedMs = 14 * MINUTE_MS;
 
     const recovered = recoverTimer(state, DEFAULT_SETTINGS, now);
-    
+
     expect(recovered.returnGraceExpirationAt).toBeGreaterThan(now);
     expect(recovered.returnGraceExpirationAt).toBeLessThanOrEqual(now + 60_000);
-    
+
     const decision = assessInterruption(
       {
         presence: "present",
@@ -174,7 +192,7 @@ describe("Behavioral Hardening Rules", () => {
       },
       now,
     );
-    
+
     // During grace period, should wait_for_context
     expect(decision.action).toBe("wait_for_context");
   });
@@ -183,7 +201,7 @@ describe("Behavioral Hardening Rules", () => {
     const now = Date.now();
     const state = createDefaultTimer(now - 5 * 60 * MINUTE_MS, DEFAULT_SETTINGS);
     state.exposureLastSampledAt = now - 3 * 60 * MINUTE_MS;
-    
+
     const recovered = recoverTimer(state, DEFAULT_SETTINGS, now);
     expect(recovered.sessionStartedAt).toBe(now); // Session reset
     expect(recovered.exposureAccumulatedMs).toBe(0);

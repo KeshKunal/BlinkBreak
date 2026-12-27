@@ -1,6 +1,6 @@
 import { hasExtensionContext, sendRequest } from "../shared/messages";
 import type { ActivitySnapshot } from "../shared/types";
-import { isHighPriorityDomain, isHighPriorityUrl } from "../shared/high-priority-sites";
+import { isHighPriorityUrl } from "../shared/high-priority-sites";
 
 type ActivityKind = "keyboard" | "pointer" | "scroll" | "click";
 
@@ -63,7 +63,6 @@ export class ActivityTracker {
     document.addEventListener("playing", this.onMediaPlaying, true);
     document.addEventListener("pause", this.onMediaStopped, true);
     document.addEventListener("ended", this.onMediaStopped, true);
-
   }
 
   stop(): void {
@@ -103,8 +102,7 @@ export class ActivityTracker {
 
   snapshot(now = Date.now()): ActivitySnapshot {
     const cutoff = now - 30_000;
-    const isProtected =
-      isHighPriorityUrl(window.location.href) || isHighPriorityDomain(window.location.hostname);
+    const isProtected = isHighPriorityUrl(window.location.href);
     const kbdCount = this.keyboardTimes.countSince(cutoff);
     const intCount = this.interactionTimes.countSince(cutoff);
     const workType: ActivitySnapshot["workType"] = isProtected
@@ -168,11 +166,7 @@ export class ActivityTracker {
 
   private emit(now = Date.now()): void {
     this.idleSignal = undefined;
-    if (
-      !this.reportingEnabled ||
-      document.visibilityState !== "visible" ||
-      !document.hasFocus()
-    ) {
+    if (!this.reportingEnabled || document.visibilityState !== "visible" || !document.hasFocus()) {
       return;
     }
     if (!hasExtensionContext()) {
@@ -224,14 +218,25 @@ export class ActivityTracker {
 
   private hasPlayingMedia(): boolean {
     this.prunePlayingMedia();
-    return this.playingMedia.size > 0;
+    return (
+      this.playingMedia.size > 0 ||
+      Array.from(document.querySelectorAll("video")).some(
+        (video) => !video.paused && !video.ended && !(video.loop && video.muted),
+      )
+    );
   }
 
   private prunePlayingMedia(match?: HTMLMediaElement): boolean {
     let matched = false;
     for (const reference of this.playingMedia) {
       const media = reference.deref();
-      if (!media || media.paused || media.ended || !media.isConnected) {
+      if (
+        !media ||
+        media.paused ||
+        media.ended ||
+        (media.loop && media.muted) ||
+        !media.isConnected
+      ) {
         this.playingMedia.delete(reference);
       } else if (media === match) {
         matched = true;

@@ -34,9 +34,9 @@ const MAX_CREDIBLE_STEP_MS = 5 * MINUTE_MS; // 5 minutes
 const UNKNOWN_PRESENCE_CREDIT_FACTOR = 0.5;
 
 export type ExposureAction =
-  | "accumulate"    // Exposure credited; timer advances
-  | "pause"         // Absence detected; timer holds
-  | "session_reset" // Long absence; fresh session
+  | "accumulate" // Exposure credited; timer advances
+  | "pause" // Absence detected; timer holds
+  | "session_reset"; // Long absence; fresh session
 
 export interface ExposureUpdate {
   action: ExposureAction;
@@ -93,7 +93,7 @@ export function computeExposureUpdate(
   // --- User present: full credit ---
   if (presence === "present") {
     const credit = Math.min(gap, MAX_CREDIBLE_STEP_MS);
-    const goalMs = settings.breakIntervalMinutes * MINUTE_MS;
+    const goalMs = timer.exposureGoalMs;
     const accumulated = Math.min(timer.exposureAccumulatedMs + credit, goalMs);
     const remaining = Math.max(0, goalMs - accumulated);
     return {
@@ -110,7 +110,7 @@ export function computeExposureUpdate(
   // --- Unknown presence: conservative half-credit ---
   // presence === "unknown" (restricted page, cold start, no content script)
   const credit = Math.min(gap, MAX_CREDIBLE_STEP_MS) * UNKNOWN_PRESENCE_CREDIT_FACTOR;
-  const goalMs = settings.breakIntervalMinutes * MINUTE_MS;
+  const goalMs = timer.exposureGoalMs;
   const accumulated = Math.min(timer.exposureAccumulatedMs + credit, goalMs);
   const remaining = Math.max(0, goalMs - accumulated);
   return {

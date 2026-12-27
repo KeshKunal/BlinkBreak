@@ -23,15 +23,9 @@ const HIGH_PRIORITY_HOSTNAMES: ReadonlySet<string> = new Set([
 ]);
 
 const HIGH_PRIORITY_URL_PATTERNS: readonly RegExp[] = [
-  /meet\.google\.com\/.+/i,
-  /zoom\.us\/j\/.+/i,
-  /teams\.microsoft\.com\/.+/i,
-  /webex\.com\/.+/i,
-  /discord\.com\/channels\/.+/i,
-  /youtube\.com\/live\/.+/i,
-  /twitch\.tv\/.+/i,
-  /docs\.google\.com\/presentation\/.*\/present/i,
-  /canva\.com\/design\/.*\/present/i,
+  /(?:^|\.)youtube\.com\/live\/.+/i,
+  /^docs\.google\.com\/presentation\/.*\/present(?:\/|$)/i,
+  /(?:^|\.)canva\.com\/design\/.*\/present(?:\/|$)/i,
 ];
 
 export function isHighPriorityDomain(hostname: string): boolean {
@@ -48,7 +42,8 @@ export function isHighPriorityUrl(url: string | undefined | null): boolean {
   try {
     const parsed = new URL(url);
     if (isHighPriorityDomain(parsed.hostname)) return true;
-    return HIGH_PRIORITY_URL_PATTERNS.some((pattern) => pattern.test(url));
+    const route=parsed.hostname + parsed.pathname;
+    return HIGH_PRIORITY_URL_PATTERNS.some((pattern) => pattern.test(route));
   } catch {
     return false;
   }

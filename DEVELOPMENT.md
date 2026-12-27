@@ -62,22 +62,16 @@ Chrome API orchestration is intentionally thin around those pure modules. Always
 
 ## Manual acceptance pass
 
-1. Install from a fresh profile and verify onboarding explains value, adaptive timing, privacy, and optional access within four steps.
-2. Allow smart timing and confirm no required all-sites warning appeared at install time.
-3. Set the interval to 5 minutes for testing, type rapidly as it expires, and verify the popup says **You’re in the flow — I’ll wait** without an overlay.
-4. Stop interacting for at least 16 seconds and verify the calm prompt appears.
-5. Test 1, 5, and 10 minute deferrals and **Wait for another pause**.
-6. Start a break, navigate to another eligible tab, and verify the in-progress surface is restored with the correct remaining time.
-7. Pause, close/reopen the browser, and verify the same remaining time is preserved; resume and verify scheduling continues.
-8. Repeat restart recovery with an overdue counting timer and a deferred timer.
-9. Test the popup at 320, 380, and 420 CSS pixels; test settings/onboarding at mobile and desktop widths.
-10. Complete every flow using only the keyboard, including Escape from prompt and active break.
-11. Verify explicit light/dark themes and system theme; enable both OS reduced motion and BlinkBreak’s reduced option.
-12. Remove page access in Settings and verify fixed scheduling, popup, and badge continue while page observation stops.
-13. Inspect `chrome.storage.local` and verify it contains only `settings`, `timer`, and aggregate `stats`.
-14. Inspect the service worker network panel and verify there are no external requests.
-15. With smart timing enabled and no break due, inspect the service worker and verify page activity does not wake it periodically.
-16. Start a break, switch tabs for several seconds, and verify animations/ticks pause while hidden and resume at the correct timestamp-derived remaining time.
+1. Load the built extension in an isolated profile. Onboarding should offer both toolbar-only and optional on-page reminders. Check both permission outcomes with Chrome's native UI.
+2. Pin the extension. Confirm a toolbar-only timer shows Rest when due. Start a break on a restricted page and check the popup.
+3. Enable site access and smart timing. Type while a five-minute interval expires. Stop for at least 16 seconds and check the corner reminder leaves keyboard focus alone.
+4. Check both Ask first and Automatic, then switch between an ordinary page, a quiet site, a known meeting host, video and fullscreen.
+5. Snooze with Escape during an active break. Check the selected delay, restart the worker, and confirm the reminder returns. End early and check that the completion total stays unchanged.
+6. Let a break finish. Check the chime when allowed, focus restoration and one completion. Change the length mid-break and verify the original end time holds.
+7. Verify a timed pause, an indefinite pause and manual resume. Check work-hour boundaries, including a Friday overnight shift.
+8. Try the popup controls, narrow settings layout, keyboard navigation, theme switching, reduced motion and preview.
+9. Disable on-page reminders. Verify page observation stops, access is removed, and the badge and popup continue working.
+10. Inspect local storage for settings, timer, stats and history. Verify snapshots and visited URLs are absent. Check that there are no external network requests from the extension.
 
 ## Release checklist
 

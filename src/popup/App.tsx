@@ -1,382 +1,314 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState } from "react";
 import {
-  ArrowRight,
-  Check,
-  CirclePause,
-  CirclePlay,
+  BellOff,
+  Bell,
+  AudioLines,
+  ChartNoAxesColumn,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  Pause,
+  Play,
   Settings,
-  SignalLow,
+  Volume2,
+  VolumeX,
+  Sparkles,
+  Pin,
+  AlarmClock,
+  Check,
+  Moon,
+  Timer,
 } from "lucide-react";
-import { Brand } from "../shared/components/Brand";
-import { Button } from "../shared/components/Button";
+import { Brand, Loading } from "../shared/components/Brand";
+import { useApp } from "../shared/use-app";
+import { clock, duration, onSchedule, isQuietSite } from "../shared/routine";
+import { chime } from "../shared/chime";
 import { sendRequest } from "../shared/messages";
-import { applyAnimationPreference, applyTheme } from "../shared/theme";
-import type { AppSnapshot, DiagnosticSummary, TimerState } from "../shared/types";
-import { usePageVisibilityLifecycle } from "../shared/use-page-visibility";
+import type { AppSnapshot } from "../shared/types";
 
-function formatCountdown(milliseconds: number): string {
-  const seconds = Math.max(0, Math.ceil(milliseconds / 1_000));
-  const minutes = Math.floor(seconds / 60);
-  return `${String(minutes).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`;
+function options(section: string) {
+  void chrome.tabs.create({ url: chrome.runtime.getURL("options.html#" + section) });
 }
-
-function remainingMs(timer: TimerState, now: number): number {
-  if (timer.status === "paused") return timer.remainingWhenPausedMs ?? 0;
-  if (["counting", "deferred"].includes(timer.status)) return Math.max(0, timer.nextBreakDueAt - now);
-  return 0;
-}
-
-function timerLabel(timer: TimerState): string {
-  switch (timer.status) {
-    case "paused":
-      return "TIME HELD";
-    default:
-      return "NEXT BREAK";
-  }
-}
-
-// ---------------------------------------------------------------------------
-// App root
-// ---------------------------------------------------------------------------
-
-const MAX_LOAD_RETRIES = 6;
-const RETRY_DELAY_MS = 800;
 
 export function App() {
-  usePageVisibilityLifecycle();
-  const [state, setState] = useState<AppSnapshot | null>(null);
-  const [diagnostics, setDiagnostics] = useState<DiagnosticSummary | null>(null);
-  const [pending, setPending] = useState<string | null>(null);
-  const [loadFailed, setLoadFailed] = useState(false);
-  const retryCount = useRef(0);
-
-  const theme = state?.settings.theme;
-  const animationPreference = state?.settings.animationPreference;
-
-  const refresh = useCallback(async () => {
-    const [stateResp, diagResp] = await Promise.all([
-      sendRequest({ type: "GET_APP_STATE" }),
-      sendRequest({ type: "GET_DIAGNOSTICS" }).catch(() => null),
-    ]);
-    if (stateResp.ok && stateResp.state) {
-      setState(stateResp.state);
-      setLoadFailed(false);
-      retryCount.current = 0;
-    }
-    if (diagResp?.ok && diagResp.diagnostics) {
-      setDiagnostics(diagResp.diagnostics);
-    }
+  const { state, page, access, error, busy, act, update } = useApp();
+  const [menu, setMenu] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 500);
+    return () => window.clearInterval(id);
   }, []);
-
   useEffect(() => {
-    let retryTimer: number | undefined;
-
-    const tryLoad = async () => {
-      try {
-        await refresh();
-      } catch {
-        retryCount.current += 1;
-        if (retryCount.current >= MAX_LOAD_RETRIES) {
-          setLoadFailed(true);
-          return;
-        }
-        retryTimer = window.setTimeout(() => void tryLoad(), RETRY_DELAY_MS);
-      }
+    if (!menu) return;
+    const dismiss = (e: Event) => {
+      if (e.target instanceof Element && !e.target.closest(".pause-area")) setMenu(false);
     };
-
-    const initial = window.setTimeout(() => void tryLoad(), 0);
-
-    const onStorage = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ) => {
-      if (
-        areaName === "local" &&
-        ["settings", "timer", "stats"].some((key) => Object.hasOwn(changes, key))
-      ) {
-        void refresh().catch(() => undefined);
-      }
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMenu(false);
     };
-    chrome.storage.onChanged.addListener(onStorage);
-
+    document.addEventListener("pointerdown", dismiss);
+    document.addEventListener("keydown", escape);
     return () => {
-      window.clearTimeout(initial);
-      window.clearTimeout(retryTimer);
-      chrome.storage.onChanged.removeListener(onStorage);
+      document.removeEventListener("pointerdown", dismiss);
+      document.removeEventListener("keydown", escape);
     };
-  }, [refresh]);
-
-  useEffect(() => {
-    if (!theme || !animationPreference) return;
-    applyTheme(theme);
-    applyAnimationPreference(animationPreference);
-  }, [animationPreference, theme]);
-
-  const act = async (label: string, action: Parameters<typeof sendRequest>[0]) => {
-    setPending(label);
-    try {
-      const response = await sendRequest(action);
-      if (response.ok && response.state) setState(response.state);
-    } finally {
-      setPending(null);
-    }
+  }, [menu]);
+  if (!state) return <Loading error={error} />;
+  const { settings: s, timer: t, stats } = state;
+  const paused = t.status === "paused",
+    active = t.status === "break_active",
+    due = ["break_due", "waiting_for_pause", "evaluating"].includes(t.status);
+  const quiet = !onSchedule(s, new Date(now));
+  const held = t.presenceState === "absent" || quiet;
+  const left = paused
+    ? (t.remainingWhenPausedMs ?? 0)
+    : active
+      ? (t.activeBreakStartedAt ?? now) + (t.activeDuration ?? s.breakDurationSeconds) * 1000 - now
+      : t.nextBreakDueAt - (held ? t.exposureLastSampledAt : now);
+  const heading = active
+    ? "Rest your eyes"
+    : paused
+      ? "Timer paused"
+      : quiet
+        ? "Outside work hours"
+        : due
+          ? "Time for a break"
+          : t.status === "deferred"
+            ? "Snoozed for"
+            : held
+              ? "Timer on hold"
+              : "Next break in";
+  const host = page?.host ?? "";
+  const muted = isQuietSite(host, s);
+  const toggleSite = () =>
+    void update({
+      quietSites: muted ? s.quietSites.filter((site) => site !== host) : [...s.quietSites, host],
+    });
+  const status =
+    t.resumeAt && paused
+      ? "Resumes at " +
+        new Date(t.resumeAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : paused
+        ? "Paused until you resume"
+        : t.holdReason ||
+          page?.reason ||
+          (!access
+            ? "Toolbar only · Enable page reminders"
+            : s.smartInterruptionEnabled
+              ? "Smart timing on"
+              : "Fixed timing");
+  const StatusIcon =
+    paused || quiet ? Moon : !access ? Pin : s.smartInterruptionEnabled ? Sparkles : Timer;
+  const openSound = () => {
+    if (!s.soundEnabled) chime();
+    void update({ soundEnabled: !s.soundEnabled });
   };
-
-  // Persistent load failure after all retries — service worker is truly unavailable.
-  if (loadFailed) {
-    return (
-      <main className="popup popup-message">
-        <Brand />
-        <h1>BlinkBreak is starting up.</h1>
-        <p>It should be ready in a moment. Try opening this popup again shortly.</p>
-      </main>
-    );
-  }
-
-  if (!state) {
-    return (
-      <main className="popup loading-screen" aria-label="Loading BlinkBreak">
-        <span className="loading-dot" />
-      </main>
-    );
-  }
-
-  if (state.timer.status === "break_active") {
-    return <PopupBreakActive state={state} onState={setState} />;
-  }
-
-  // Determine whether the current tab has limited page access.
-  const hasLimitedAccess =
-    diagnostics !== null && !diagnostics.isCurrentPageInjectable;
-
   return (
     <main className="popup">
-      <header className="popup-header">
+      <header>
         <Brand />
-        <button
-          className="icon-button"
-          type="button"
-          aria-label="Open BlinkBreak settings"
-          onClick={() => void chrome.runtime.openOptionsPage()}
-        >
-          <Settings />
-        </button>
+        <div>
+          {host &&
+            (!muted || s.quietSites.includes(host)) &&
+            (muted || s.quietSites.length < 100) && (
+              <button
+                className="icon"
+                title={(muted ? "Remove from quiet sites · " : "Mute reminders on ") + host}
+                aria-label={"Quiet site " + host}
+                aria-pressed={muted}
+                disabled={busy}
+                onClick={toggleSite}
+              >
+                {muted ? <BellOff /> : <Bell />}
+              </button>
+            )}
+          <button
+            className="icon"
+            disabled={busy}
+            onClick={openSound}
+            title={s.soundEnabled ? "Mute end chime" : "Enable end chime"}
+            aria-label="End chime"
+            aria-pressed={s.soundEnabled}
+          >
+            {s.soundEnabled ? <Volume2 /> : <VolumeX />}
+          </button>
+          <button
+            className="icon"
+            title="Settings"
+            aria-label="Open settings"
+            onClick={() => void chrome.runtime.openOptionsPage()}
+          >
+            <Settings />
+          </button>
+        </div>
       </header>
+      <section className="lake vista" aria-label={heading}>
+        <h1>{heading}</h1>
+        <strong role="timer" className={due ? "ready" : ""}>
+          {due ? "Ready" : clock(left)}
+        </strong>
+      </section>
+      {active ? (
+        <Active state={state} act={act} />
+      ) : (
+        <>
+          <div className="actions">
+            <button
+              className="primary"
+              disabled={busy}
+              onClick={() =>
+                void act(paused ? { type: "RESUME_TIMER" } : { type: "TAKE_BREAK_NOW" })
+              }
+            >
+              {paused ? (
+                <>
+                  <Play />
+                  Resume timer
+                </>
+              ) : (
+                <>
+                  <Eye />
+                  Take a break <span>{duration(s.breakDurationSeconds)}</span>
+                </>
+              )}
+            </button>
+            {!paused && (
+              <div className="pause-area">
+                <button
+                  className="secondary"
+                  disabled={busy}
+                  aria-expanded={menu}
+                  onClick={() => setMenu(!menu)}
+                >
+                  <Pause /> Pause <ChevronDown />
+                </button>
+                {menu && (
+                  <div className="pause-menu" role="group" aria-label="Pause for">
+                    {[15, 30, 60, 120, undefined].map((m) => (
+                      <button
+                        key={m ?? 0}
+                        onClick={() => {
+                          setMenu(false);
+                          void act({ type: "PAUSE_TIMER", minutes: m });
+                        }}
+                      >
+                        {m
+                          ? m < 60
+                            ? m + " minutes"
+                            : m / 60 + (m === 60 ? " hour" : " hours")
+                          : "Until I resume"}
+                      </button>
+                    ))}
+                    <button
+                      onClick={() => {
+                        setMenu(false);
+                        void act({ type: "START_SESSION" });
+                      }}
+                    >
+                      Restart timer
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+          {due && (
+            <div className="due-actions">
+              <button
+                className="link"
+                onClick={() => void act({ type: "DEFER_BREAK", minutes: s.defaultDeferralMinutes })}
+              >
+                Snooze {s.defaultDeferralMinutes}m
+              </button>
+              <button className="link" onClick={() => void act({ type: "SKIP_BREAK" })}>
+                Skip this break
+              </button>
+            </div>
+          )}
+          <button className="today" onClick={() => options("activity")}>
+            <span className="today-head">
+              <b>Today</b>
+              <span>
+                <ChartNoAxesColumn />
+                Activity
+                <ChevronRight />
+              </span>
+            </span>
+            <span className="segments">
+              {Array.from({ length: s.dailyGoal }, (_, i) => (
+                <i key={i} className={i < stats.completed ? "filled" : ""} />
+              ))}
+            </span>
+            <span className="metrics">
+              <span>
+                {stats.completed >= s.dailyGoal && <Check />}
+                <b>{stats.completed}</b> / {s.dailyGoal} breaks
+              </span>
+              <span>
+                <b>{duration(stats.totalBreakSeconds)}</b> rested
+              </span>
+            </span>
+          </button>
+          <button
+            className="status"
+            onClick={() => options(paused || quiet ? "schedule" : "reminders")}
+          >
+            <StatusIcon /> {status}
+            <ChevronRight />
+          </button>
+        </>
+      )}
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+    </main>
+  );
+}
 
-      <TimerSection key={state.timer.lastTransitionAt} state={state} />
-
-      {hasLimitedAccess && <LimitedAccessChip />}
-
-      <div className="primary-actions">
-        <Button
-          variant="secondary"
-          disabled={pending !== null}
+function Active({
+  state: { timer, settings },
+  act,
+}: {
+  state: AppSnapshot;
+  act: ReturnType<typeof useApp>["act"];
+}) {
+  const seconds = timer.activeDuration ?? settings.breakDurationSeconds;
+  useEffect(() => {
+    if (timer.activeBreakStartedAt === null) return;
+    const id = window.setTimeout(
+      () => {
+        if (settings.soundEnabled && document.hasFocus()) chime();
+        void sendRequest({ type: "COMPLETE_BREAK", elapsedSeconds: seconds }).catch(() => null);
+      },
+      Math.max(0, timer.activeBreakStartedAt + seconds * 1000 - Date.now()),
+    );
+    return () => clearTimeout(id);
+  }, [timer.activeBreakStartedAt, seconds, settings.soundEnabled]);
+  return (
+    <section className="rest">
+      <h2>Look into the distance.</h2>
+      <p>Find something far away. Relax your shoulders and blink slowly.</p>
+      {settings.soundEnabled && (
+        <small>
+          <AudioLines /> End chime on
+        </small>
+      )}
+      <div className="actions">
+        <button
+          className="secondary"
           onClick={() =>
-            void act(
-              state.timer.status === "paused" ? "resume" : "pause",
-              state.timer.status === "paused"
-                ? { type: "RESUME_TIMER" }
-                : { type: "PAUSE_TIMER" },
-            )
+            void act({ type: "DEFER_BREAK", minutes: settings.defaultDeferralMinutes })
           }
         >
-          {state.timer.status === "paused" ? <CirclePlay /> : <CirclePause />}
-          {state.timer.status === "paused" ? "Resume" : "Pause"}
-        </Button>
-        <Button
-          variant="ghost"
-          disabled={pending !== null}
-          onClick={() => void act("start", { type: "TAKE_BREAK_NOW" })}
-        >
-          Take a break now
-          <ArrowRight />
-        </Button>
+          <AlarmClock />
+          Snooze {settings.defaultDeferralMinutes}m
+        </button>
+        <button className="link" onClick={() => void act({ type: "SKIP_BREAK" })}>
+          End early
+        </button>
       </div>
-    </main>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Limited page access chip — non-blocking, muted, informational
-// ---------------------------------------------------------------------------
-
-function LimitedAccessChip() {
-  return (
-    <div className="limited-access-chip" aria-label="Limited page access — BlinkBreak is still active">
-      <SignalLow size={12} aria-hidden="true" />
-      <span>Limited page access</span>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Active break view
-// ---------------------------------------------------------------------------
-
-function PopupBreakActive({ state, onState }: { state: AppSnapshot; onState: (state: AppSnapshot) => void }) {
-  const [pending, setPending] = useState(false);
-  const now = useTimestampClock(true);
-  const startedAt = state.timer.activeBreakStartedAt ?? now;
-  const elapsedSeconds = Math.max(0, (now - startedAt) / 1_000);
-  const remaining = Math.max(0, state.settings.breakDurationSeconds - elapsedSeconds);
-
-  const finish = useCallback(async () => {
-    if (pending) return;
-    setPending(true);
-    try {
-      const response = await sendRequest({
-        type: "COMPLETE_BREAK",
-        elapsedSeconds: Math.round(elapsedSeconds),
-      });
-      if (response.ok && response.state) {
-        onState(response.state);
-      }
-    } finally {
-      setPending(false);
-    }
-  }, [elapsedSeconds, onState, pending]);
-
-  useEffect(() => {
-    if (remaining <= 0) {
-      const timer = window.setTimeout(() => void finish(), 0);
-      return () => window.clearTimeout(timer);
-    }
-  }, [finish, remaining]);
-
-  const duration = state.settings.breakDurationSeconds;
-  const progress = duration > 0 ? Math.min(1, Math.max(0, remaining / duration)) : 0;
-  const radius = 84;
-  const circumference = 2 * Math.PI * radius;
-
-  return (
-    <main className="popup">
-      <header className="popup-header">
-        <Brand />
-      </header>
-
-      <section className="timer-section" aria-labelledby="active-break-heading">
-        <div className="timer-ring">
-          <svg viewBox="0 0 196 196" aria-hidden="true">
-            <circle className="ring-track" cx="98" cy="98" r={radius} />
-            <circle
-              className="ring-progress"
-              cx="98"
-              cy="98"
-              r={radius}
-              style={{
-                strokeDasharray: circumference,
-                strokeDashoffset: circumference * (1 - progress),
-              }}
-            />
-          </svg>
-          <div className="timer-center">
-            <span className="timer-label" id="active-break-heading">
-              REST YOUR EYES
-            </span>
-            <strong className="countdown" role="timer">
-              {formatCountdown(remaining * 1_000)}
-            </strong>
-          </div>
-        </div>
-      </section>
-
-      <div className="primary-actions">
-        <Button variant="primary" disabled={pending} onClick={() => void finish()}>
-          <Check /> Finish break
-        </Button>
-      </div>
-    </main>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Hooks
-// ---------------------------------------------------------------------------
-
-function useTimestampClock(active: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    if (!active) return;
-    let timer: number | undefined;
-    const clear = () => {
-      if (timer !== undefined) window.clearTimeout(timer);
-      timer = undefined;
-    };
-    const schedule = () => {
-      clear();
-      if (document.visibilityState !== "visible") return;
-      const delay = 1_010 - (Date.now() % 1_000);
-      timer = window.setTimeout(() => {
-        timer = undefined;
-        setNow(Date.now());
-        schedule();
-      }, delay);
-    };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === "visible") {
-        setNow(Date.now());
-        schedule();
-      } else {
-        clear();
-      }
-    };
-    schedule();
-    document.addEventListener("visibilitychange", onVisibilityChange, { passive: true });
-    return () => {
-      clear();
-      document.removeEventListener("visibilitychange", onVisibilityChange);
-    };
-  }, [active]);
-
-  return now;
-}
-
-// ---------------------------------------------------------------------------
-// Timer display components
-// ---------------------------------------------------------------------------
-
-function TimerSection({ state }: { state: AppSnapshot }) {
-  const clockActive = ["counting", "deferred"].includes(state.timer.status);
-  const now = useTimestampClock(clockActive);
-  const remaining = remainingMs(state.timer, now);
-  const intervalMs = state.settings.breakIntervalMinutes * 60_000;
-  const progress = ["counting", "deferred", "paused"].includes(state.timer.status)
-    ? Math.min(1, Math.max(0, 1 - remaining / intervalMs))
-    : 1;
-
-  return (
-    <section className="timer-section" aria-labelledby="next-break-heading">
-      <TimerRing progress={progress} paused={state.timer.status === "paused"}>
-        <span className="timer-label" id="next-break-heading">
-          {timerLabel(state.timer)}
-        </span>
-        <strong className="countdown" role="timer">
-          {remaining === 0 && !["paused", "counting", "deferred"].includes(state.timer.status)
-            ? "READY"
-            : formatCountdown(remaining)}
-        </strong>
-      </TimerRing>
     </section>
-  );
-}
-
-function TimerRing({ progress, paused, children }: { progress: number; paused: boolean; children: ReactNode }) {
-  const radius = 84;
-  const circumference = 2 * Math.PI * radius;
-  return (
-    <div className={`timer-ring ${paused ? "is-paused" : ""}`}>
-      <svg viewBox="0 0 196 196" aria-hidden="true">
-        <circle className="ring-track" cx="98" cy="98" r={radius} />
-        <circle
-          className="ring-progress"
-          cx="98"
-          cy="98"
-          r={radius}
-          style={{ strokeDasharray: circumference, strokeDashoffset: circumference * (1 - progress) }}
-        />
-      </svg>
-      <div className="timer-center">{children}</div>
-    </div>
   );
 }

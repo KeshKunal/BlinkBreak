@@ -10,6 +10,7 @@ await buildEsbuild({
   },
   outdir: "dist",
   bundle: true,
+  loader: { ".webp": "dataurl" },
   format: "esm",
   target: "chrome120",
   minify: true,

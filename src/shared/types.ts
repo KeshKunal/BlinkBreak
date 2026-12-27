@@ -22,10 +22,19 @@ export interface UserSettings {
   theme: ThemePreference;
   dailyGoal: number;
   onboardingComplete: boolean;
+  promptFirst: boolean;
+  workHours: boolean;
+  workStart: string;
+  workEnd: string;
+  weekdaysOnly: boolean;
+  quietSites: string[];
 }
 
 export interface TimerState {
   status: TimerStatus;
+  resumeAt: number | null;
+  holdReason: string | null;
+  activeDuration: number | null;
   sessionStartedAt: number;
   lastBreakCompletedAt: number | null;
   /** Convenience scheduling field — derived from exposure accounting.
@@ -99,39 +108,39 @@ export interface InterruptionAssessment {
 
 /** Whether the user is at the computer. */
 export type PresenceVerdict =
-  | "present"       // Interaction confirmed recently
-  | "absent"        // No activity for > ABSENCE_THRESHOLD_MS
-  | "long_absence"  // No activity for > LONG_ABSENCE_THRESHOLD_MS → session reset
-  | "unknown";      // Cannot determine (no content script, cold start, restricted page)
+  | "present" // Interaction confirmed recently
+  | "absent" // No activity for > ABSENCE_THRESHOLD_MS
+  | "long_absence" // No activity for > LONG_ABSENCE_THRESHOLD_MS → session reset
+  | "unknown"; // Cannot determine (no content script, cold start, restricted page)
 
 /** Whether the current context is appropriate for a break interruption. */
 export type ContextVerdict =
-  | "clear"    // Normal; no contraindications
-  | "busy"     // Meeting, call, live presentation
-  | "focused"  // Fullscreen or intensive keyboard activity
-  | "media"    // Unpaused media
-  | "limited"  // Restricted page — content script unavailable
+  | "clear" // Normal; no contraindications
+  | "busy" // Meeting, call, live presentation
+  | "focused" // Fullscreen or intensive keyboard activity
+  | "media" // Unpaused media
+  | "limited" // Restricted page — content script unavailable
   | "blocked"; // Explicitly paused by user
 
 /** Page injectability classification. */
 export type PageAccessibility =
-  | "injectable"         // Normal http / https
-  | "restricted_scheme"  // chrome://, edge://, brave://, about:, data:, …
-  | "extension_page"     // chrome-extension://
-  | "pdf"                // Browser PDF viewer
-  | "unknown";           // No URL available
+  | "injectable" // Normal http / https
+  | "restricted_scheme" // chrome://, edge://, brave://, about:, data:, …
+  | "extension_page" // chrome-extension://
+  | "pdf" // Browser PDF viewer
+  | "unknown"; // No URL available
 
 // ---------------------------------------------------------------------------
 // Interruption decision (replaces InterruptionAssessment as the output type)
 // ---------------------------------------------------------------------------
 
 export type InterruptionAction =
-  | "show_break"        // Proceed to BREAK_ACTIVE
-  | "wait_for_context"  // Context blocked; re-evaluate later
-  | "wait_for_pause"    // User active; wait for natural pause
-  | "defer_absence"     // User absent; push timer forward
-  | "session_reset"     // Long absence; fresh session
-  | "continue";         // Not yet due; keep counting
+  | "show_break" // Proceed to BREAK_ACTIVE
+  | "wait_for_context" // Context blocked; re-evaluate later
+  | "wait_for_pause" // User active; wait for natural pause
+  | "defer_absence" // User absent; push timer forward
+  | "session_reset" // Long absence; fresh session
+  | "continue"; // Not yet due; keep counting
 
 export interface InterruptionDecision {
   action: InterruptionAction;
@@ -144,6 +153,7 @@ export interface AppSnapshot {
   settings: UserSettings;
   timer: TimerState;
   stats: DailyStats;
+  history?: DailyStats[];
 }
 
 // ---------------------------------------------------------------------------

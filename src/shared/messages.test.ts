@@ -15,6 +15,8 @@ describe("extension message validation", () => {
 
   it("rejects arbitrary commands and invalid payloads", () => {
     expect(isExtensionRequest({ type: "DELETE_EVERYTHING" })).toBe(false);
+    expect(isExtensionRequest({ type: "PAUSE_TIMER", minutes: -1 })).toBe(false);
+    expect(isExtensionRequest({ type: "DEFER_BREAK", minutes: 2.4 })).toBe(false);
     expect(isExtensionRequest({ type: "DEFER_BREAK", minutes: 999 })).toBe(false);
     expect(isExtensionRequest({ type: "COMPLETE_BREAK", elapsedSeconds: Number.NaN })).toBe(false);
   });

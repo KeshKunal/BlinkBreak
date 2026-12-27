@@ -1,4 +1,4 @@
-import { DEFAULT_SETTINGS } from "./defaults";
+import { DEFAULT_SETTINGS, localDateKey } from "./defaults";
 import type { AppSnapshot, DailyStats, TimerState, UserSettings } from "./types";
 import { sanitizeSettings, sanitizeStats, sanitizeTimer } from "./validation";
 
@@ -6,6 +6,7 @@ export const STORAGE_KEYS = {
   settings: "settings",
   timer: "timer",
   stats: "stats",
+  history: "history",
 } as const;
 
 function storageArea(): chrome.storage.StorageArea {
@@ -23,7 +24,15 @@ async function readAppSnapshot(now: number): Promise<{
   const settings = sanitizeSettings(stored[STORAGE_KEYS.settings] ?? DEFAULT_SETTINGS);
   const timer = sanitizeTimer(stored[STORAGE_KEYS.timer], settings, now);
   const stats = sanitizeStats(stored[STORAGE_KEYS.stats], new Date(now));
-  return { state: { settings, timer, stats }, stored };
+  const past = Array.isArray(stored.history) ? stored.history : [];
+  const history: DailyStats[] = [];
+  for (let i = 6; i > 0; i--) {
+    const date = new Date(now);
+    date.setDate(date.getDate() - i);
+    const entry = [stored.stats, ...past].find((row) => row?.date === localDateKey(date));
+    if (entry) history.push(sanitizeStats(entry, date));
+  }
+  return { state: { settings, timer, stats, history }, stored };
 }
 
 export async function loadAppSnapshot(now = Date.now()): Promise<AppSnapshot> {
@@ -35,10 +44,18 @@ export async function loadAppSnapshotForStartup(now = Date.now()): Promise<{
   needsPersistence: boolean;
 }> {
   const { state, stored } = await readAppSnapshot(now);
+  // Chrome may return object keys in a different order after worker sleep.
+  const canonical = (value: unknown): string =>
+    JSON.stringify(value, (_key, entry) =>
+      entry && typeof entry === "object" && !Array.isArray(entry)
+        ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => a.localeCompare(b)))
+        : entry,
+    );
   const needsPersistence =
-    JSON.stringify(stored[STORAGE_KEYS.settings]) !== JSON.stringify(state.settings) ||
-    JSON.stringify(stored[STORAGE_KEYS.timer]) !== JSON.stringify(state.timer) ||
-    JSON.stringify(stored[STORAGE_KEYS.stats]) !== JSON.stringify(state.stats);
+    canonical(stored.settings) !== canonical(state.settings) ||
+    canonical(stored.history ?? []) !== canonical(state.history) ||
+    canonical(stored.timer) !== canonical(state.timer) ||
+    canonical(stored.stats) !== canonical(state.stats);
   return { state, needsPersistence };
 }
 
@@ -59,5 +76,6 @@ export async function saveAppSnapshot(snapshot: AppSnapshot): Promise<void> {
     [STORAGE_KEYS.settings]: snapshot.settings,
     [STORAGE_KEYS.timer]: snapshot.timer,
     [STORAGE_KEYS.stats]: snapshot.stats,
+    [STORAGE_KEYS.history]: snapshot.history ?? [],
   });
 }

@@ -6,12 +6,7 @@ import {
   MINUTE_MS,
 } from "../shared/defaults";
 import { ABSENCE_THRESHOLD_MS, LONG_ABSENCE_THRESHOLD_MS } from "../shared/heuristics";
-import {
-  classifyGap,
-  recoverAppSnapshot,
-  recoverTimer,
-  transitionTimer,
-} from "./timer-engine";
+import { classifyGap, recoverAppSnapshot, recoverTimer, transitionTimer } from "./timer-engine";
 
 describe("timer engine", () => {
   const now = 1_800_000_000_000;
@@ -27,7 +22,12 @@ describe("timer engine", () => {
   it("pauses with remaining time and resumes from that duration", () => {
     const timer = createDefaultTimer(now, DEFAULT_SETTINGS);
     const paused = transitionTimer(timer, { type: "PAUSE" }, DEFAULT_SETTINGS, now + MINUTE_MS);
-    const resumed = transitionTimer(paused, { type: "RESUME" }, DEFAULT_SETTINGS, now + 5 * MINUTE_MS);
+    const resumed = transitionTimer(
+      paused,
+      { type: "RESUME" },
+      DEFAULT_SETTINGS,
+      now + 5 * MINUTE_MS,
+    );
 
     expect(paused.status).toBe("paused");
     expect(paused.remainingWhenPausedMs).toBe(14 * MINUTE_MS);
@@ -101,7 +101,11 @@ describe("timer engine", () => {
   it("recovers into SESSION_RESET after a long absence gap", () => {
     const timer = createDefaultTimer(now, DEFAULT_SETTINGS);
     // Simulate 3 hours elapsed (exposureLastSampledAt is at `now`, recovery at now+3h)
-    const recovered = recoverTimer(timer, DEFAULT_SETTINGS, now + LONG_ABSENCE_THRESHOLD_MS + MINUTE_MS);
+    const recovered = recoverTimer(
+      timer,
+      DEFAULT_SETTINGS,
+      now + LONG_ABSENCE_THRESHOLD_MS + MINUTE_MS,
+    );
     expect(recovered.status).toBe("counting");
     // Fresh session — no instant break
     expect(recovered.exposureAccumulatedMs).toBe(0);
@@ -133,8 +137,46 @@ describe("timer engine", () => {
     expect(recovered.status).toBe("evaluating");
   });
 
+  it("clears stale reminders when the browser slept through a break", () => {
+    const previous = {
+      ...createDefaultTimer(now),
+      status: "break_due" as const,
+      exposureAccumulatedMs: 15 * MINUTE_MS,
+    };
+    const recovered = recoverTimer(previous, DEFAULT_SETTINGS, now + 11 * MINUTE_MS);
+    expect(recovered.status).toBe("counting");
+    expect(recovered.exposureAccumulatedMs).toBe(0);
+    expect(recovered.nextBreakDueAt).toBe(now + 26 * MINUTE_MS);
+  });
+
+  it("attributes a break recovered after midnight to its completion date", () => {
+    const start = new Date(2026, 2, 9, 23, 59).getTime();
+    const timer = transitionTimer(
+      createDefaultTimer(start),
+      { type: "START_BREAK" },
+      DEFAULT_SETTINGS,
+      start,
+    );
+    const state = recoverAppSnapshot(
+      {
+        timer,
+        settings: DEFAULT_SETTINGS,
+        stats: createDefaultStats(new Date(start + 120000)),
+        history: [createDefaultStats(new Date(start))],
+      },
+      start + 120000,
+    );
+    expect(state.stats.completed).toBe(0);
+    expect(state.history?.[0].completed).toBe(1);
+  });
+
   it("preserves paused state across recovery", () => {
-    const paused = transitionTimer(createDefaultTimer(now, DEFAULT_SETTINGS), { type: "PAUSE" }, DEFAULT_SETTINGS, now);
+    const paused = transitionTimer(
+      createDefaultTimer(now, DEFAULT_SETTINGS),
+      { type: "PAUSE" },
+      DEFAULT_SETTINGS,
+      now,
+    );
     expect(recoverTimer(paused, DEFAULT_SETTINGS, now + 3 * 60 * 60_000).status).toBe("paused");
   });
 

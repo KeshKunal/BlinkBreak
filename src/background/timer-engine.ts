@@ -12,12 +12,12 @@
  * presence-aware and delegates to the four-concept model.
  */
 
-import { MINUTE_MS, createDefaultTimer } from "../shared/defaults";
-import { 
-  ABSENCE_THRESHOLD_MS, 
+import { MINUTE_MS, createDefaultTimer, localDateKey } from "../shared/defaults";
+import {
+  ABSENCE_THRESHOLD_MS,
   LONG_ABSENCE_THRESHOLD_MS,
   RETURN_GRACE_MIN_MS,
-  RETURN_GRACE_MAX_MS
+  RETURN_GRACE_MAX_MS,
 } from "../shared/heuristics";
 
 import type { AppSnapshot, PresenceVerdict, TimerState, UserSettings } from "../shared/types";
@@ -28,7 +28,7 @@ export type TimerEvent =
   | { type: "WAIT_FOR_PAUSE"; delayMs: number }
   | { type: "START_BREAK" }
   | { type: "DEFER"; minutes: number }
-  | { type: "PAUSE" }
+  | { type: "PAUSE"; minutes?: number }
   | { type: "RESUME" }
   | { type: "COMPLETE" }
   | { type: "INTERVAL_CHANGED" }
@@ -67,6 +67,9 @@ export function transitionTimer(
         ...state,
         status: "break_active",
         activeBreakStartedAt: now,
+        activeDuration: settings.breakDurationSeconds,
+        breakDeferredUntil: null,
+        holdReason: null,
         nextEvaluationAt: null,
         lastTransitionAt: now,
         maxDeferralStartedAt: null,
@@ -76,10 +79,12 @@ export function transitionTimer(
     case "DEFER": {
       if (state.status === "paused") return state;
       const until = now + Math.max(1, Math.min(30, event.minutes)) * MINUTE_MS;
-      const goalMs = state.exposureGoalMs;
+      const goalMs = until - now;
       return {
         ...state,
         status: "deferred",
+        activeDuration: null,
+        holdReason: null,
         nextBreakDueAt: until,
         breakDeferredUntil: until,
         nextEvaluationAt: null,
@@ -88,6 +93,8 @@ export function transitionTimer(
         lastTransitionAt: now,
         maxDeferralStartedAt: null,
         returnGraceExpirationAt: null,
+        presenceState:"unknown",
+        lastPresenceConfirmedAt:now,
         // Reset exposure so the deferred interval counts fresh time.
         exposureAccumulatedMs: 0,
         exposureGoalMs: goalMs,
@@ -98,11 +105,15 @@ export function transitionTimer(
     case "PAUSE": {
       if (state.status === "paused") return state;
       const remaining = ["counting", "deferred"].includes(state.status)
-        ? Math.max(0, state.nextBreakDueAt - now)
+        ? Math.max(0, state.nextBreakDueAt - (state.presenceState==="absent" ? state.exposureLastSampledAt : now))
         : 0;
       return {
         ...state,
         status: "paused",
+        holdReason: null,
+        activeDuration: null,
+        resumeAt: event.minutes ? now + event.minutes * MINUTE_MS : null,
+        exposureAccumulatedMs: Math.max(0, state.exposureGoalMs - remaining),
         remainingWhenPausedMs: remaining,
         nextEvaluationAt: null,
         activeBreakStartedAt: null,
@@ -114,9 +125,16 @@ export function transitionTimer(
       if (state.status !== "paused") return state;
       return {
         ...state,
-        status: "counting",
+        status: state.breakDeferredUntil ? "deferred" : "counting",
+        resumeAt: null,
         nextBreakDueAt: now + Math.max(0, state.remainingWhenPausedMs ?? 0),
-        breakDeferredUntil: null,
+        breakDeferredUntil: state.breakDeferredUntil
+          ? now + (state.remainingWhenPausedMs ?? 0)
+          : null,
+        exposureAccumulatedMs: Math.max(
+          0,
+          state.exposureGoalMs - (state.remainingWhenPausedMs ?? 0),
+        ),
         remainingWhenPausedMs: null,
         sessionStartedAt: now,
         lastTransitionAt: now,
@@ -133,6 +151,8 @@ export function transitionTimer(
         status: "counting",
         sessionStartedAt: now,
         lastBreakCompletedAt: now,
+        activeDuration: null,
+        holdReason: null,
         nextBreakDueAt: now + settings.breakIntervalMinutes * MINUTE_MS,
         breakDeferredUntil: null,
         nextEvaluationAt: null,
@@ -151,12 +171,14 @@ export function transitionTimer(
       };
 
     case "INTERVAL_CHANGED":
-      if (state.status !== "counting") return state;
+      if (state.status === "break_active" || state.breakDeferredUntil) return state;
       return {
-        ...state,
-        nextBreakDueAt: now + settings.breakIntervalMinutes * MINUTE_MS,
-        exposureGoalMs: settings.breakIntervalMinutes * MINUTE_MS,
-        lastTransitionAt: now,
+        ...createDefaultTimer(now, settings),
+        status: state.status === "paused" ? "paused" : "counting",
+        remainingWhenPausedMs:
+          state.status === "paused" ? settings.breakIntervalMinutes * MINUTE_MS : null,
+        resumeAt: state.resumeAt,
+        lastBreakCompletedAt: state.lastBreakCompletedAt,
       };
 
     case "EXPOSURE_UPDATE": {
@@ -202,11 +224,16 @@ export function recoverTimer(
   settings: UserSettings,
   now = Date.now(),
 ): TimerState {
-  if (state.status === "paused") return state;
+  if (state.status === "paused")
+    return state.resumeAt && state.resumeAt <= now
+      ? transitionTimer(state, { type: "RESUME" }, settings, now)
+      : state;
 
   // Always complete an in-progress break if its duration has elapsed.
   if (state.status === "break_active") {
-    const completionAt = (state.activeBreakStartedAt ?? now) + settings.breakDurationSeconds * 1000;
+    const completionAt =
+      (state.activeBreakStartedAt ?? now) +
+      (state.activeDuration ?? settings.breakDurationSeconds) * 1000;
     if (completionAt > now) return state;
     return transitionTimer(state, { type: "COMPLETE" }, settings, completionAt);
   }
@@ -218,30 +245,31 @@ export function recoverTimer(
     return transitionTimer(state, { type: "SESSION_RESET" }, settings, now);
   }
 
-  // Regular absence: push the deadline forward so the break is not immediately due.
+  // A missed sampling window of ten minutes is a natural break.
   if (gap >= ABSENCE_THRESHOLD_MS) {
-    const remaining = Math.max(0, state.exposureGoalMs - state.exposureAccumulatedMs);
-    
+    const fresh = transitionTimer(state, { type: "SESSION_RESET" }, settings, now);
+
     // For 30 min-2 hr absence, use a short 30-60 second return grace period.
     let grace = 0;
     if (gap >= 30 * 60_000) {
-       const fraction = Math.min(1, Math.max(0, (gap - 30 * 60_000) / (LONG_ABSENCE_THRESHOLD_MS - 30 * 60_000)));
-       grace = RETURN_GRACE_MIN_MS + fraction * (RETURN_GRACE_MAX_MS - RETURN_GRACE_MIN_MS);
+      const fraction = Math.min(
+        1,
+        Math.max(0, (gap - 30 * 60_000) / (LONG_ABSENCE_THRESHOLD_MS - 30 * 60_000)),
+      );
+      grace = RETURN_GRACE_MIN_MS + fraction * (RETURN_GRACE_MAX_MS - RETURN_GRACE_MIN_MS);
     }
-    
+
     return {
-      ...state,
-      nextBreakDueAt: now + remaining,
-      exposureLastSampledAt: now,
+      ...fresh,
       presenceState: "absent",
-      lastTransitionAt: now,
-      returnGraceExpirationAt: grace > 0 ? now + grace : state.returnGraceExpirationAt,
+      holdReason: "Away from browser",
+      returnGraceExpirationAt: grace > 0 ? now + grace : null,
     };
   }
 
   // Short gap (< 10 min): resume normally. Mark as evaluating if the deadline
   // has passed (the controller will evaluate break conditions properly).
-  if (["waiting_for_pause"].includes(state.status) && (state.nextEvaluationAt ?? 0) > now) {
+  if (["waiting_for_pause", "break_due"].includes(state.status)) {
     return state;
   }
   if (["counting", "deferred"].includes(state.status) && state.nextBreakDueAt > now) {
@@ -249,7 +277,7 @@ export function recoverTimer(
   }
 
   // Deadline passed within the short-gap window: mark as evaluating.
-  // The controller's evaluateDueBreak will run the four-concept check.
+  // The controller rechecks eligibility before displaying anything.
   return transitionTimer(state, { type: "DUE" }, settings, now);
 }
 
@@ -263,31 +291,38 @@ export function completeBreakInSnapshot(
   completedAt = Date.now(),
 ): AppSnapshot {
   if (state.timer.status !== "break_active") return state;
+  const date = localDateKey(new Date(completedAt));
   const focusEndedAt = state.timer.activeBreakStartedAt ?? completedAt;
   const uninterruptedMs = Math.max(0, focusEndedAt - state.timer.sessionStartedAt);
+  const addBreak = (stats: AppSnapshot["stats"]) => ({
+    ...stats,
+    completed: stats.completed + 1,
+    totalBreakSeconds:
+      stats.totalBreakSeconds +
+      Math.min(
+        state.timer.activeDuration ?? state.settings.breakDurationSeconds,
+        Math.max(0, elapsedSeconds),
+      ),
+    totalCompletedIntervalMs: stats.totalCompletedIntervalMs + uninterruptedMs,
+    longestUninterruptedMs: Math.max(stats.longestUninterruptedMs, uninterruptedMs),
+  });
   return {
     ...state,
     timer: transitionTimer(state.timer, { type: "COMPLETE" }, state.settings, completedAt),
-    stats: {
-      ...state.stats,
-      completed: state.stats.completed + 1,
-      totalBreakSeconds:
-        state.stats.totalBreakSeconds +
-        Math.min(state.settings.breakDurationSeconds, Math.max(0, elapsedSeconds)),
-      totalCompletedIntervalMs: state.stats.totalCompletedIntervalMs + uninterruptedMs,
-      longestUninterruptedMs: Math.max(state.stats.longestUninterruptedMs, uninterruptedMs),
-    },
+    stats: date === state.stats.date ? addBreak(state.stats) : state.stats,
+    history: state.history?.map((day) => (day.date === date ? addBreak(day) : day)),
   };
 }
 
 export function recoverAppSnapshot(state: AppSnapshot, now = Date.now()): AppSnapshot {
   const startedAt = state.timer.activeBreakStartedAt;
   if (state.timer.status === "break_active" && startedAt !== null) {
-    const completedAt = startedAt + state.settings.breakDurationSeconds * 1_000;
+    const completedAt =
+      startedAt + (state.timer.activeDuration ?? state.settings.breakDurationSeconds) * 1_000;
     if (completedAt <= now) {
       const completed = completeBreakInSnapshot(
         state,
-        state.settings.breakDurationSeconds,
+        state.timer.activeDuration ?? state.settings.breakDurationSeconds,
         completedAt,
       );
       const timer = recoverTimer(completed.timer, completed.settings, now);

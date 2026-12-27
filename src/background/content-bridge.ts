@@ -13,7 +13,8 @@
 import { isActivitySnapshot, type ContentCommand } from "../shared/messages";
 import { classifyUrl, isInjectable } from "../shared/page-access";
 import { SITE_ACCESS } from "../shared/site-access";
-import { loadAppSnapshot } from "../shared/storage";
+import { isQuietSite } from "../shared/routine";
+import { isHighPriorityUrl } from "../shared/high-priority-sites";
 import type { ActivitySnapshot, AppSnapshot, PageAccessibility } from "../shared/types";
 import type { DiagnosticsCollector } from "./diagnostics";
 
@@ -58,6 +59,7 @@ export class ContentBridge {
   }
 
   forgetTab(tabId: number): void {
+    if (this.shownTab === tabId) this.releaseSurface();
     this.knownTabs.delete(tabId);
     this.diagnostics?.forgetTab(tabId);
     this.diagnostics?.record({ timestamp: Date.now(), kind: "tab_closed", tabId });
@@ -71,12 +73,13 @@ export class ContentBridge {
    * Get the activity snapshot from the active tab, along with its access class.
    * Callers should check `access` to understand WHY `snapshot` may be null.
    */
-  async getActiveSnapshot(): Promise<SnapshotResult> {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tab?.id === undefined) return { snapshot: null, access: "unknown" };
+  get enabled() {
+    return this.hasSiteAccess;
+  }
 
-    const access = classifyUrl(tab.url);
-    if (!isInjectable(tab.url)) {
+  async getSnapshot(tab?: chrome.tabs.Tab): Promise<SnapshotResult> {
+    const access = classifyUrl(tab?.url);
+    if (!this.hasSiteAccess || tab?.id === undefined || !isInjectable(tab.url)) {
       return { snapshot: null, access };
     }
 
@@ -98,59 +101,47 @@ export class ContentBridge {
     return { snapshot: null, access };
   }
 
-  async showOnActiveTab(state?: AppSnapshot, playSound = false): Promise<void> {
-    let tab: chrome.tabs.Tab | undefined = (
-      await chrome.tabs.query({ active: true, lastFocusedWindow: true })
-    )[0];
-    if (tab?.id === undefined) {
-      tab = (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
-    }
-    if (tab?.id === undefined) {
-      const tabs = await chrome.tabs.query({ active: true });
-      tab = tabs.find((t) => t.url && isInjectable(t.url));
-    }
-    if (tab?.id !== undefined) {
-      await this.ensureOnTab(tab.id, tab.url);
-      await this.showOnTab(tab.id, state, playSound);
-    }
+  // Only one foreground tab owns a reminder. Never replay an overlay on all
+  // newly loaded tabs, even while the timer is already in a break.
+  private shownTab: number | undefined;
+
+  releaseSurface() {
+    this.shownTab = undefined;
   }
 
-  async showOnTab(tabId: number, state?: AppSnapshot, playSound = false): Promise<void> {
-    const current = state ?? (await loadAppSnapshot());
-    let command: ContentCommand = { type: "HIDE_BREAK_UI" };
-    if (current.timer.status === "break_active") {
-      command = { type: "SHOW_ACTIVE_BREAK", state: current, playSound };
+  async hideSurface(): Promise<void> {
+    const id = this.shownTab;
+    this.shownTab = undefined;
+    if (id !== undefined) await this.send(id, { type: "HIDE_BREAK_UI" });
+  }
+
+  async show(state: AppSnapshot, tab?: chrome.tabs.Tab): Promise<boolean> {
+    if (this.shownTab !== tab?.id) await this.hideSurface();
+    if (
+      !this.hasSiteAccess ||
+      tab?.id === undefined ||
+      !isInjectable(tab.url) ||
+      isHighPriorityUrl(tab.url) ||
+      isQuietSite(tab.url, state.settings)
+    ) {
+      await this.hideSurface();
+      return false;
     }
+    const command: ContentCommand =
+      state.timer.status === "break_active"
+        ? { type: "SHOW_ACTIVE_BREAK", state }
+        : { type: "SHOW_REMINDER", state };
+    const accepted = await this.send(tab.id, command);
+    if (accepted) this.shownTab = tab.id;
+    return accepted;
+  }
+
+  private async send(tabId: number, command: ContentCommand): Promise<boolean> {
     try {
-      await chrome.tabs.sendMessage(tabId, command);
+      return (await chrome.tabs.sendMessage(tabId, command)) === true;
     } catch {
-      if (this.hasSiteAccess) {
-        try {
-          await chrome.scripting.executeScript({
-            target: { tabId },
-            files: ["content.js"],
-          });
-          await chrome.tabs.sendMessage(tabId, command);
-        } catch {
-          // Restricted page or injection failed silently.
-        }
-      }
+      return false;
     }
-  }
-
-  async hideOnActiveTab(): Promise<void> {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tab?.id === undefined) return;
-    try {
-      await chrome.tabs.sendMessage(tab.id, { type: "HIDE_BREAK_UI" } satisfies ContentCommand);
-    } catch {
-      // No surface on restricted page — expected.
-    }
-  }
-
-  async setPauseReportingOnActiveTab(enabled: boolean): Promise<void> {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tab?.id !== undefined) await this.setPauseReportingOnTab(tab.id, enabled);
   }
 
   async setPauseReportingOnTab(tabId: number, enabled: boolean): Promise<void> {
@@ -184,10 +175,9 @@ export class ContentBridge {
 
     // Check if already connected.
     try {
-      const response = await chrome.tabs.sendMessage(
-        tabId,
-        { type: "PING_CONTENT" } satisfies ContentCommand,
-      );
+      const response = await chrome.tabs.sendMessage(tabId, {
+        type: "PING_CONTENT",
+      } satisfies ContentCommand);
       if (response?.ready === true) {
         const existing = this.knownTabs.get(tabId);
         if (existing) {
@@ -221,6 +211,7 @@ export class ContentBridge {
       ?.getRegisteredContentScripts({ ids: [CONTENT_SCRIPT_ID] })
       .catch(() => []);
     const exists = Boolean(registered?.length);
+    const removed = (this.hasSiteAccess || exists) && !hasAccess;
     this.hasSiteAccess = hasAccess;
 
     if (hasAccess && !exists) {
@@ -238,6 +229,8 @@ export class ContentBridge {
     }
 
     if (!hasAccess) {
+      await this.hideSurface();
+      if (removed) await this.broadcastTracking(false);
       this.knownTabs.clear();
     } else {
       await this.injectIntoActiveTab();

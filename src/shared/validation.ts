@@ -1,4 +1,11 @@
-import { DEFAULT_SETTINGS, createDefaultStats, createDefaultTimer, localDateKey, MINUTE_MS } from "./defaults";
+import { normalizeDomain } from "./routine";
+import {
+  DEFAULT_SETTINGS,
+  createDefaultStats,
+  createDefaultTimer,
+  localDateKey,
+  MINUTE_MS,
+} from "./defaults";
 import type { DailyStats, PresenceVerdict, TimerState, TimerStatus, UserSettings } from "./types";
 
 const TIMER_STATUSES: TimerStatus[] = [
@@ -29,6 +36,14 @@ function timestamp(value: unknown, fallback: number): number {
   return finiteNumber(value, fallback, 0, Number.MAX_SAFE_INTEGER);
 }
 
+function validTime(value: unknown, fallback: string) {
+  return typeof value === "string" && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : fallback;
+}
+
+function wholeNumber(value: unknown, fallback: number, min: number, max: number) {
+  return Math.round(finiteNumber(value, fallback, min, max));
+}
+
 export function sanitizeSettings(value: unknown): UserSettings {
   const source = record(value);
   const sensitivity = ["low", "balanced", "high"].includes(String(source.sensitivity))
@@ -44,13 +59,13 @@ export function sanitizeSettings(value: unknown): UserSettings {
     : DEFAULT_SETTINGS.animationPreference;
 
   return {
-    breakIntervalMinutes: finiteNumber(
+    breakIntervalMinutes: wholeNumber(
       source.breakIntervalMinutes,
       DEFAULT_SETTINGS.breakIntervalMinutes,
       5,
       120,
     ),
-    breakDurationSeconds: finiteNumber(
+    breakDurationSeconds: wholeNumber(
       source.breakDurationSeconds,
       DEFAULT_SETTINGS.breakDurationSeconds,
       10,
@@ -60,8 +75,16 @@ export function sanitizeSettings(value: unknown): UserSettings {
       typeof source.smartInterruptionEnabled === "boolean"
         ? source.smartInterruptionEnabled
         : DEFAULT_SETTINGS.smartInterruptionEnabled,
+    promptFirst: source.promptFirst !== false,
+    workHours: source.workHours === true,
+    weekdaysOnly: source.weekdaysOnly === true,
+    workStart: validTime(source.workStart, DEFAULT_SETTINGS.workStart),
+    workEnd: validTime(source.workEnd, DEFAULT_SETTINGS.workEnd),
+    quietSites: Array.isArray(source.quietSites)
+      ? [...new Set(source.quietSites.map(normalizeDomain).filter(Boolean))].slice(0, 100)
+      : [],
     sensitivity,
-    defaultDeferralMinutes: finiteNumber(
+    defaultDeferralMinutes: wholeNumber(
       source.defaultDeferralMinutes,
       DEFAULT_SETTINGS.defaultDeferralMinutes,
       1,
@@ -102,14 +125,15 @@ export function sanitizeTimer(
   const goalMs = settings.breakIntervalMinutes * MINUTE_MS;
 
   // Sanitize exposure fields — fall back gracefully for pre-upgrade stored state.
-  const exposureGoalMs = finiteNumber(source.exposureGoalMs, goalMs, MINUTE_MS, 120 * MINUTE_MS);
-  const exposureAccumulatedMs = finiteNumber(
-    source.exposureAccumulatedMs,
-    0,
-    0,
-    exposureGoalMs,
+  const exposureGoalMs =
+    typeof source.breakDeferredUntil === "number"
+      ? finiteNumber(source.exposureGoalMs, goalMs, MINUTE_MS, 30 * MINUTE_MS)
+      : goalMs;
+  const exposureAccumulatedMs = finiteNumber(source.exposureAccumulatedMs, 0, 0, exposureGoalMs);
+  const exposureLastSampledAt = timestamp(
+    source.exposureLastSampledAt,
+    fallback.exposureLastSampledAt,
   );
-  const exposureLastSampledAt = timestamp(source.exposureLastSampledAt, fallback.exposureLastSampledAt);
   const lastPresenceConfirmedAt = timestamp(
     source.lastPresenceConfirmedAt,
     fallback.lastPresenceConfirmedAt,
@@ -122,9 +146,18 @@ export function sanitizeTimer(
 
   return {
     status,
+    resumeAt:
+      status === "paused" && typeof source.resumeAt === "number"
+        ? timestamp(source.resumeAt, now)
+        : null,
+    holdReason: typeof source.holdReason === "string" ? source.holdReason.slice(0, 80) : null,
+    activeDuration:
+      status === "break_active"
+        ? finiteNumber(source.activeDuration, settings.breakDurationSeconds, 10, 120)
+        : null,
     sessionStartedAt: timestamp(source.sessionStartedAt, fallback.sessionStartedAt),
     lastBreakCompletedAt:
-      source.lastBreakCompletedAt === null
+      source.lastBreakCompletedAt == null
         ? null
         : timestamp(source.lastBreakCompletedAt, fallback.lastBreakCompletedAt ?? now),
     nextBreakDueAt: timestamp(source.nextBreakDueAt, fallback.nextBreakDueAt),
