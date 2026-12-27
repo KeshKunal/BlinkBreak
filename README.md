@@ -1,47 +1,29 @@
-# <img src="public/icons/logo.png" alt="BlinkBreak Icon" width="36" height="36" align="top"> BlinkBreak `v1.1.0` (Stable)
+# BlinkBreak 2.0
 
-**Developed by KSquare**
+A local Chrome extension for taking short breaks from the screen. Built by KSquare.
 
-**BlinkBreak** is a tested, stable, privacy-first, and intelligent Chrome extension that protects your eye health with guided eye resets (20-20-20 rule) without breaking your workflow.
+[See the popup](store-assets/v2/popup.png) · [First run](store-assets/v2/onboarding.png) · [Settings](store-assets/v2/settings.png) · [Break](store-assets/v2/break.png)
 
----
+## Get started
 
-## Key Features
+1. Extract `BlinkBreak-v2.0.0.zip`, or run `npm ci` and `npm run build` to generate `dist/`.
+2. Open `chrome://extensions`, turn on Developer mode and choose **Load unpacked**. Select the extracted folder or `dist/`, whichever contains the built manifest and background.js. For an existing unpacked install pointed at this build, use **Reload**.
+3. Choose a routine. Setup suggests 20 seconds every 20 minutes. Pin BlinkBreak from the Extensions menu for easy access.
 
-- **Direct & Frictionless Breaks**: Starts 20-second active eye resets automatically with soothing breathing visualizers—no annoying prompt modals.
-- **Flexible Snooze Control**: In-break **"Do later"** options (`5 min`, `10 min`, `Wait for next pause`) allow instant postponing without friction.
-- **Prohibited on High-Priority Sites**: Zero popups during video calls or meetings on **Zoom, Google Meet, Microsoft Teams, Webex, Discord, Twitch, and presentations**.
-- **Adaptive Work-Flow Timing**: Intelligent local engine detects deep flow (rapid coding/typing) and waits for a natural micro-pause before triggering.
-- **100% Local & Private**: No account, no cloud servers, no telemetry, and zero tracking of keystrokes or URLs.
-- **Calm & Accessible UI**: Dark/light modes, soft optional audio chimes, full keyboard navigation, and reduced motion support.
+## Choose how reminders work
 
----
+- **Toolbar only** requires no site access. The icon shows **Rest** when a break is due. Open it to start. Keep the popup open for the end chime on pages without an overlay.
+- **On-page reminders** use optional permission on regular web pages. The default corner prompt waits for you to start. Choose **Automatic** under Reminders to go straight to the break. Protected pages and detected videos or fullscreen sessions hold on-page reminders. The toolbar still works.
+- **Smart timing** waits for a lull in activity. Switch it off for fixed intervals with the same page protections. This is a browser timer. It cannot measure gaze or activity in other apps.
 
-## How to Use
+## During the day
 
-### Option 1: Install from Releases (Easiest)
-1. Go to the [Releases page](https://github.com/KeshKunal/BlinkBreak/releases) on GitHub.
-2. Download the latest `BlinkBreak-v1.1.0.zip` file (do **not** download the "Source code" zip).
-3. Unzip the downloaded file.
-4. Open `chrome://extensions` in Chrome, turn on **Developer mode**, click **Load unpacked**, and select the unzipped folder.
+- Start early with **Take a break**. Look away from the screen. Turn on the chime for a cue to return. Browser audio rules can silence it.
+- Use **Snooze** for your usual delay, its arrow for another length, or Escape during a full break. **End early** and **Skip** start a new interval without adding to your completed count.
+- Use **Pause** to hold the remaining time for 15, 30, 60 or 120 minutes or until you resume. **Restart timer** gives you a fresh interval after time away.
+- Use the bell to quiet the current website. Manage domains and their subdomains in **Reminders**. Set local working hours and see your last seven days in settings.
+- Existing intervals and daily totals carry forward. New weekly history starts with the data already available. The default reminder style is now **Ask first**.
 
-### Option 2: Build from Source
-If you downloaded the source code directly or want to build it yourself:
-1. **Install dependencies and build**:
-   ```bash
-   npm install
-   npm run package
-   ```
-2. This will generate the `BlinkBreak-v1.1.0.zip` file in the root directory.
-3. Unzip the generated zip file.
-4. Open `chrome://extensions` in Chrome, turn on **Developer mode**, click **Load unpacked**, and select the unzipped folder.
+[Privacy](PRIVACY.md) · [Design decisions](REDESIGN.md) · [Architecture](ARCHITECTURE.md) · [Development](DEVELOPMENT.md)
 
----
-
-**Enjoy seamless eye care**: BlinkBreak runs quietly in the background, keeping track of your focus and prompting gentle breaks only at the right moment.
-
----
-
-## License
-
-MIT
+Run `npm run check` for type checking, lint, tests and build validation. Run `npm run package` to create the ZIP. Runtime code, art and fonts ship locally. Code is MIT licensed. DM Sans is distributed under the [OFL](public/DM-Sans-LICENSE.txt).

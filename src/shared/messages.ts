@@ -7,7 +7,8 @@ export type ExtensionRequest =
   | { type: "UPDATE_SETTINGS"; patch: Partial<UserSettings> }
   | { type: "SYNC_SITE_ACCESS" }
   | { type: "START_SESSION" }
-  | { type: "PAUSE_TIMER" }
+  | { type: "PAUSE_TIMER"; minutes?: number }
+  | { type: "SKIP_BREAK" }
   | { type: "RESUME_TIMER" }
   | { type: "TAKE_BREAK_NOW" }
   | { type: "START_BREAK" }
@@ -16,13 +17,26 @@ export type ExtensionRequest =
   | { type: "ACTIVITY_UPDATE"; snapshot: ActivitySnapshot }
   | { type: "GET_ACTIVITY_SNAPSHOT" };
 
+export interface PageInfo {
+  host: string;
+  reason: string | null;
+}
+
 export type BackgroundResponse =
-  | { ok: true; state?: AppSnapshot; diagnostics?: DiagnosticSummary; trackingEnabled?: boolean; reportingEnabled?: boolean }
+  | {
+      ok: true;
+      state?: AppSnapshot;
+      page?: PageInfo;
+      diagnostics?: DiagnosticSummary;
+      trackingEnabled?: boolean;
+      reportingEnabled?: boolean;
+    }
   | { ok: false; error: string };
 
 export type ContentCommand =
   | { type: "PING_CONTENT" }
-  | { type: "SHOW_ACTIVE_BREAK"; state: AppSnapshot; playSound?: boolean }
+  | { type: "SHOW_REMINDER"; state: AppSnapshot }
+  | { type: "SHOW_ACTIVE_BREAK"; state: AppSnapshot }
   | { type: "SET_ACTIVITY_TRACKING"; enabled: boolean }
   | { type: "SET_PAUSE_REPORTING"; enabled: boolean }
   | { type: "HIDE_BREAK_UI" };
@@ -56,7 +70,7 @@ export function isExtensionRequest(value: unknown): value is ExtensionRequest {
   switch (value.type) {
     case "GET_APP_STATE":
     case "GET_DIAGNOSTICS":
-    case "PAUSE_TIMER":
+    case "SKIP_BREAK":
     case "RESUME_TIMER":
     case "TAKE_BREAK_NOW":
     case "START_BREAK":
@@ -64,12 +78,22 @@ export function isExtensionRequest(value: unknown): value is ExtensionRequest {
     case "SYNC_SITE_ACCESS":
     case "START_SESSION":
       return true;
+    case "PAUSE_TIMER":
+      return (
+        value.minutes === undefined ||
+        (typeof value.minutes === "number" && [15, 30, 60, 120].includes(value.minutes))
+      );
     case "CONTENT_HELLO":
       return typeof value.instanceId === "string" && value.instanceId.length > 0;
     case "UPDATE_SETTINGS":
       return isRecord(value.patch);
     case "DEFER_BREAK":
-      return typeof value.minutes === "number" && value.minutes >= 1 && value.minutes <= 30;
+      return (
+        typeof value.minutes === "number" &&
+        Number.isInteger(value.minutes) &&
+        value.minutes >= 1 &&
+        value.minutes <= 30
+      );
     case "COMPLETE_BREAK":
       return (
         typeof value.elapsedSeconds === "number" &&

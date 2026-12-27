@@ -1,48 +1,41 @@
-/**
- * controller.ts
- *
- * Serialises extension events, persists state transitions, schedules alarms,
- * and coordinates tabs.
- *
- * The four-concept model is orchestrated in evaluateDueBreak():
- *   1. ExposureTracker  — has enough meaningful screen time accumulated?
- *   2. PresenceDetector — is the user actually present?
- *   3. ContextDetector  — is the current moment contextually appropriate?
- *   4. InterruptionEngine — what should we do right now?
- *
- * Content scripts are supplementary. Every code path handles a missing
- * content script gracefully. The timer never depends on script availability.
- */
-
 import {
   isExtensionRequest,
   type BackgroundResponse,
   type ExtensionRequest,
 } from "../shared/messages";
-import { createDefaultTimer } from "../shared/defaults";
+import { MINUTE_MS } from "../shared/defaults";
 import {
   loadAppSnapshot,
   loadAppSnapshotForStartup,
   saveAppSnapshot,
-  saveSettings,
   saveTimer,
 } from "../shared/storage";
-import type { ActivitySnapshot, AppSnapshot, TimerState } from "../shared/types";
+import type { AppSnapshot, TimerState } from "../shared/types";
 import { sanitizeSettings } from "../shared/validation";
 import { classifyUrl } from "../shared/page-access";
 import { detectPresence } from "../shared/presence-detector";
 import { detectContext } from "../shared/context-detector";
+import { isQuietSite, normalizeDomain, onSchedule, nextWorkStart } from "../shared/routine";
+import { ABSENCE_THRESHOLD_MS } from "../shared/heuristics";
 import { ContentBridge } from "./content-bridge";
 import { DiagnosticsCollector } from "./diagnostics";
 import { computeExposureUpdate, isExposureDue } from "./exposure-tracker";
 import { assessInterruption } from "./interruption-engine";
-import {
-  completeBreakInSnapshot,
-  recoverAppSnapshot,
-  transitionTimer,
-} from "./timer-engine";
+import { completeBreakInSnapshot, recoverAppSnapshot, transitionTimer } from "./timer-engine";
 
 const SCHEDULER_ALARM = "blinkbreak-scheduler";
+
+function pageHoldReason(
+  context: ReturnType<typeof detectContext>,
+  url: string | undefined,
+  settings: AppSnapshot["settings"],
+) {
+  if (isQuietSite(url, settings)) return "Quiet site";
+  if (context === "busy") return "Meeting or presentation";
+  if (context === "focused") return "Full screen";
+  if (context === "media") return "Video playing";
+  return null;
+}
 
 export class BlinkBreakController {
   private content = new ContentBridge();
@@ -78,36 +71,25 @@ export class BlinkBreakController {
       }
       void this.enqueue(() => this.handleRequest(message, sender))
         .then(sendResponse)
-        .catch(() => sendResponse({ ok: false, error: "BlinkBreak could not complete that action" }));
+        .catch(() =>
+          sendResponse({ ok: false, error: "BlinkBreak could not complete that action" }),
+        );
       return true;
     });
 
-    chrome.tabs.onActivated.addListener(({ tabId }) => {
-      void this.enqueue(() => this.onTabActivated(tabId));
+    chrome.tabs.onActivated.addListener(() => void this.enqueue(() => this.syncActiveTab()));
+    chrome.tabs.onUpdated.addListener((_id, change, tab) => {
+      if (tab.active && change.status === "complete") void this.enqueue(() => this.syncActiveTab());
     });
-
-    // Handle in-tab navigation (SPA, reload, cross-origin, back/forward).
-    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-      // Only act on full page commits, not every loading step.
-      if (changeInfo.status !== "complete") return;
-      void this.enqueue(() => this.onTabNavigated(tabId, tab.url));
-    });
-
-    chrome.windows.onFocusChanged.addListener(() => {
-      void this.enqueue(() => this.syncActiveTab());
-    });
-
-    chrome.tabs.onRemoved.addListener((tabId) => {
-      this.content.forgetTab(tabId);
-      this.diagnostics.record({ timestamp: Date.now(), kind: "tab_closed", tabId });
-    });
-
-    chrome.permissions.onAdded.addListener(() =>
-      void this.enqueue(() => this.content.syncRegistration()),
-    );
-    chrome.permissions.onRemoved.addListener(() =>
-      void this.enqueue(() => this.content.syncRegistration()),
-    );
+    chrome.windows.onFocusChanged.addListener(() => void this.enqueue(() => this.syncActiveTab()));
+    chrome.tabs.onRemoved.addListener((id) => this.content.forgetTab(id));
+    const accessChanged = () =>
+      void this.enqueue(async () => {
+        await this.content.syncRegistration();
+        await this.syncActiveTab();
+      });
+    chrome.permissions.onAdded.addListener(accessChanged);
+    chrome.permissions.onRemoved.addListener(accessChanged);
 
     this.diagnostics.record({ timestamp: Date.now(), kind: "worker_started" });
     void this.enqueue(() => this.initialize());
@@ -129,459 +111,377 @@ export class BlinkBreakController {
     const startup = await loadAppSnapshotForStartup(now);
     const state = recoverAppSnapshot(startup.state, now);
     if (startup.needsPersistence || state !== startup.state) await saveAppSnapshot(state);
-    this.diagnostics.noteTimer(state.timer);
     await this.syncRuntime(state);
-    if (state.timer.status === "break_active") {
-      await this.content.showOnActiveTab(state);
-    }
     this.initialized = true;
+    if (state.timer.status === "break_active" || state.timer.status === "break_due")
+      await this.syncActiveTab();
+  }
+
+  private async foreground() {
+    const win = await chrome.windows.getLastFocused().catch(() => undefined);
+    if (!win?.focused || win.id === undefined) return;
+    const [tab] = await chrome.tabs.query({ active: true, windowId: win.id }).catch(() => []);
+    return tab;
   }
 
   private async handleRequest(
     message: ExtensionRequest,
     sender: chrome.runtime.MessageSender,
   ): Promise<BackgroundResponse> {
+    if (!this.initialized) await this.initialize();
+    if (message.type === "GET_DIAGNOSTICS")
+      return { ok: true, diagnostics: this.diagnostics.summarize() };
+    const state = await loadAppSnapshot();
+    const { timer, settings } = state;
+    const now = Date.now();
+    const trackingEnabled = this.content.enabled && settings.smartInterruptionEnabled;
     switch (message.type) {
       case "GET_APP_STATE": {
-        const state = await loadAppSnapshot();
-        return { ok: true, state };
+        if (!this.content.enabled || !sender.url?.endsWith("/popup.html"))
+          return { ok: true, state };
+        const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+        const { snapshot, access } = await this.content.getSnapshot(tab);
+        const context = detectContext(snapshot, tab?.url, "counting", access);
+        const reason =
+          pageHoldReason(context, tab?.url, settings) ??
+          (!snapshot ? "Toolbar only on this page" : null);
+        return { ok: true, state, page: { host: normalizeDomain(tab?.url), reason } };
       }
-
-      case "GET_DIAGNOSTICS": {
-        return { ok: true, diagnostics: this.diagnostics.summarize() };
-      }
-
-      // CONTENT_HELLO — replaces CONTENT_READY with explicit handshake.
-      // The content script sends this on load and retries with backoff if
-      // the service worker is still starting. The response carries full sync state.
       case "CONTENT_HELLO": {
-        if (sender.tab?.id === undefined) {
-          return { ok: false, error: "Content context rejected" };
-        }
-        const tabId = sender.tab.id;
-        const access = classifyUrl(sender.tab.url);
-        this.content.noteReady(tabId, message.instanceId, access);
-        this.diagnostics.record({
-          timestamp: Date.now(),
-          kind: "content_sync_sent",
-          tabId,
-          reason: `access=${access}`,
-        });
-        const state = await loadAppSnapshot();
-        await this.content.showOnTab(tabId, state);
-        const trackingEnabled = state.settings.smartInterruptionEnabled;
-        const reportingEnabled =
-          trackingEnabled && state.timer.status === "waiting_for_pause";
-        return { ok: true, state, trackingEnabled, reportingEnabled };
+        if (sender.tab?.id === undefined) return { ok: false, error: "Missing tab" };
+        const id = sender.tab.id;
+        this.content.noteReady(id, message.instanceId, classifyUrl(sender.tab.url));
+        if (sender.tab.active && ["break_due", "break_active"].includes(timer.status))
+          await this.syncActiveTab();
+        return {
+          ok: true,
+          trackingEnabled,
+          reportingEnabled:
+            trackingEnabled &&
+            timer.status === "waiting_for_pause" &&
+            timer.holdReason === "Waiting for a pause" &&
+            sender.tab.active,
+        };
       }
-
       case "ACTIVITY_UPDATE": {
-        if (sender.tab?.id === undefined || sender.tab.active !== true) {
-          return { ok: false, error: "Activity update rejected" };
-        }
-        const state = await loadAppSnapshot();
-        if (state.timer.status === "waiting_for_pause") {
-          const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-          const access = classifyUrl(activeTab?.url);
-          const context = detectContext(
-            message.snapshot,
-            activeTab?.url,
-            state.timer.status,
-            access,
-          );
-          const presence = detectPresence(
-            Date.now(),
-            state.timer.exposureLastSampledAt,
-            state.timer.lastPresenceConfirmedAt,
-            message.snapshot,
-          );
-          const decision = assessInterruption({ 
-            presence, 
-            context, 
-            snapshot: message.snapshot, 
-            sensitivity: state.settings.sensitivity,
-            maxDeferralStartedAt: state.timer.maxDeferralStartedAt,
-            returnGraceExpirationAt: state.timer.returnGraceExpirationAt
-          });
-          this.diagnostics.recordDecision(decision);
-          if (decision.action === "show_break") {
-            await this.evaluateDueBreak(message.snapshot, state);
-          }
-        } else {
-          await this.content.setPauseReportingOnTab(sender.tab.id, false);
-        }
+        if (
+          trackingEnabled &&
+          timer.status === "waiting_for_pause" &&
+          sender.tab?.id !== undefined &&
+          (await this.foreground())?.id === sender.tab.id
+        )
+          await this.evaluate(state);
         return { ok: true };
       }
-
+      case "SYNC_SITE_ACCESS":
+        await this.content.syncRegistration();
+        await this.syncActiveTab();
+        return { ok: true, state };
       case "UPDATE_SETTINGS": {
-        const state = await loadAppSnapshot();
-        const previousInterval = state.settings.breakIntervalMinutes;
-        state.settings = sanitizeSettings({ ...state.settings, ...message.patch });
-        if (state.settings.breakIntervalMinutes !== previousInterval) {
-          state.timer = transitionTimer(
-            state.timer,
-            { type: "INTERVAL_CHANGED" },
-            state.settings,
-          );
+        state.settings = sanitizeSettings({ ...settings, ...message.patch });
+        if (settings.breakIntervalMinutes !== state.settings.breakIntervalMinutes) {
+          state.timer = transitionTimer(timer, { type: "INTERVAL_CHANGED" }, state.settings, now);
         }
-        await saveSettings(state.settings);
-        await saveTimer(state.timer);
-        await this.content.broadcastTracking(state.settings.smartInterruptionEnabled);
-        if (!state.settings.smartInterruptionEnabled && state.timer.status === "waiting_for_pause") {
-          await this.evaluateDueBreak(null, state);
+        if (
+          this.content.enabled &&
+          settings.smartInterruptionEnabled !== state.settings.smartInterruptionEnabled
+        ) {
+          await this.content.broadcastTracking(state.settings.smartInterruptionEnabled);
+        }
+        await saveAppSnapshot(state);
+        if (
+          ["break_due", "waiting_for_pause"].includes(state.timer.status) ||
+          "workHours" in message.patch ||
+          "workStart" in message.patch ||
+          "workEnd" in message.patch ||
+          "weekdaysOnly" in message.patch
+        ) {
+          await this.evaluate(state);
         } else {
           await this.syncRuntime(state);
         }
         return { ok: true, state };
       }
-
-      case "SYNC_SITE_ACCESS": {
-        await this.content.syncRegistration();
-        const state = await loadAppSnapshot();
-        return { ok: true, state };
-      }
-
-      case "START_SESSION": {
-        const state = await loadAppSnapshot();
-        state.timer = createDefaultTimer(Date.now(), state.settings);
-        await saveTimer(state.timer);
-        await this.content.hideOnActiveTab();
-        await this.syncRuntime(state);
-        return { ok: true, state };
-      }
-
+      case "START_SESSION":
+        state.timer = transitionTimer(timer,{type:"SESSION_RESET"},settings,now);
+        break;
+      case "SKIP_BREAK":
+        if (!["break_active", "break_due", "waiting_for_pause"].includes(timer.status))
+          return { ok: true, state };
+        state.timer = transitionTimer(timer, { type: "SESSION_RESET" }, settings, now);
+        break;
       case "PAUSE_TIMER":
-        return this.changeTimer((state) => {
-          state.timer = transitionTimer(state.timer, { type: "PAUSE" }, state.settings);
-        }, true);
-
+        state.timer = transitionTimer(
+          timer,
+          { type: "PAUSE", minutes: message.minutes },
+          settings,
+          now,
+        );
+        break;
       case "RESUME_TIMER":
-        return this.changeTimer((state) => {
-          const wasPaused = state.timer.status === "paused";
-          state.timer = transitionTimer(state.timer, { type: "RESUME" }, state.settings);
-          if (wasPaused) state.stats.focusSessions += 1;
-        }, true);
-
-      case "TAKE_BREAK_NOW": {
-        const state = await loadAppSnapshot();
-        if (state.timer.status === "paused") return { ok: true, state };
-        state.timer = transitionTimer(state.timer, { type: "DUE" }, state.settings);
-        state.timer = transitionTimer(state.timer, { type: "START_BREAK" }, state.settings);
-        await saveAppSnapshot(state);
-        await this.syncRuntime(state);
-        await this.content.showOnActiveTab(state);
-        return { ok: true, state };
-      }
-
+        if (timer.status === "paused") state.stats.focusSessions++;
+        state.timer = transitionTimer(timer, { type: "RESUME" }, settings, now);
+        break;
+      case "TAKE_BREAK_NOW":
       case "START_BREAK": {
-        const state = await loadAppSnapshot();
-        state.timer = transitionTimer(state.timer, { type: "START_BREAK" }, state.settings);
-        await saveAppSnapshot(state);
-        await this.syncRuntime(state);
-        await this.content.showOnActiveTab(state, sender.tab?.id === undefined);
-        return { ok: true, state };
+        if (message.type === "START_BREAK" && timer.status !== "break_due")
+          return { ok: true, state };
+        if (timer.status === "break_active" || timer.status === "paused")
+          return { ok: true, state };
+        const tab = await this.foreground();
+        if (sender.tab && message.type === "START_BREAK" && sender.tab.id !== tab?.id)
+          return { ok: false, error: "Return to the reminder tab." };
+        state.timer = transitionTimer(timer, { type: "START_BREAK" }, settings, now);
+        // The popup itself is a break surface even on restricted pages.
+        const shown = await this.content.show(state, tab);
+        if (!shown && message.type === "START_BREAK")
+          return { ok: false, error: "Open BlinkBreak to start your break." };
+        break;
       }
-
       case "DEFER_BREAK":
-        return this.changeTimer(async (state) => {
-          state.timer = transitionTimer(
-            state.timer,
-            { type: "DEFER", minutes: message.minutes },
-            state.settings,
-          );
-          state.stats.deferred += 1;
-          await this.content.hideOnActiveTab();
-        });
-
+        if (!["break_active", "break_due", "waiting_for_pause"].includes(timer.status))
+          return { ok: true, state };
+        state.timer = transitionTimer(
+          timer,
+          { type: "DEFER", minutes: message.minutes },
+          settings,
+          now,
+        );
+        state.stats.deferred++;
+        break;
       case "COMPLETE_BREAK":
-        return this.completeBreak(message.elapsedSeconds);
-
+        return { ok: true, state: await this.complete(state) };
       case "GET_ACTIVITY_SNAPSHOT":
         return { ok: false, error: "Activity snapshots are provided by page contexts" };
     }
-  }
-
-  private async changeTimer(
-    mutation: (state: AppSnapshot) => void | Promise<void>,
-    hideSurface = false,
-  ): Promise<BackgroundResponse> {
-    const state = await loadAppSnapshot();
-    await mutation(state);
     await saveAppSnapshot(state);
-    if (hideSurface) await this.content.hideOnActiveTab();
     await this.syncRuntime(state);
     return { ok: true, state };
   }
 
-  private async completeBreak(elapsedSeconds: number): Promise<BackgroundResponse> {
-    const current = await loadAppSnapshot();
-    if (current.timer.status !== "break_active") return { ok: true, state: current };
-    const now = Date.now();
-    const state = completeBreakInSnapshot(current, elapsedSeconds, now);
-    this.diagnostics.record({ timestamp: now, kind: "break_completed" });
-    await saveAppSnapshot(state);
-    this.diagnostics.noteTimer(state.timer);
-    await this.syncRuntime(state);
-    return { ok: true, state };
+  private async complete(state: AppSnapshot) {
+    const { timer, settings } = state;
+    if (timer.status !== "break_active" || timer.activeBreakStartedAt === null) return state;
+    const duration = timer.activeDuration ?? settings.breakDurationSeconds;
+    const end = timer.activeBreakStartedAt + duration * 1000;
+    if (Date.now() < end) {
+      await this.schedule(state);
+      return state;
+    }
+    const completed = completeBreakInSnapshot(state, duration, end);
+    await saveAppSnapshot(completed);
+    // The surface finishes its chime and acknowledgement on its own clock.
+    this.content.releaseSurface();
+    await this.syncRuntime(completed);
+    return completed;
   }
 
-  private async onAlarm(): Promise<void> {
+  private async onAlarm() {
     const state = await loadAppSnapshot();
-    if (state.timer.status === "paused") return;
-
+    if (state.timer.status === "paused") {
+      if (state.timer.resumeAt && state.timer.resumeAt <= Date.now()) {
+        state.timer = transitionTimer(state.timer, { type: "RESUME" }, state.settings);
+        await saveTimer(state.timer);
+      }
+      return this.syncRuntime(state);
+    }
     if (state.timer.status === "break_active") {
-      const startedAt = state.timer.activeBreakStartedAt ?? Date.now();
-      const elapsed = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
-      await this.completeBreak(elapsed);
+      await this.complete(state);
       return;
     }
-
-    await this.evaluateDueBreak(undefined, state);
+    await this.evaluate(state);
   }
 
-  /**
-   * Core four-concept orchestration point.
-   * Called on alarm, ACTIVITY_UPDATE (when waiting_for_pause), and navigation.
-   */
-  private async evaluateDueBreak(
-    suppliedSnapshot?: ActivitySnapshot | null,
-    suppliedState?: AppSnapshot,
-  ): Promise<void> {
-    const state = suppliedState ?? (await loadAppSnapshot());
-    if (["paused", "break_active"].includes(state.timer.status)) return;
-
+  private async evaluate(state: AppSnapshot) {
+    const { settings, timer } = state;
+    if (timer.status === "paused" || timer.status === "break_active")
+      return this.syncRuntime(state);
     const now = Date.now();
-
-    // --- Step 1: Get snapshot and access class ---
-    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-    const { snapshot, access } =
-      suppliedSnapshot !== undefined
-        ? { snapshot: suppliedSnapshot, access: classifyUrl(activeTab?.url) }
-        : await this.content.getActiveSnapshot();
-
-    // --- Step 2: Presence detection ---
-    const presence = detectPresence(
-      now,
-      state.timer.exposureLastSampledAt,
-      state.timer.lastPresenceConfirmedAt,
-      snapshot,
-    );
-    this.diagnostics.notePresence(presence);
-
-    // --- Step 3: Exposure update (advance or pause/reset the exposure counter) ---
-    const exposureUpdate = computeExposureUpdate(state.timer, presence, now, state.settings);
-    state.timer = transitionTimer(
-      state.timer,
-      { type: "EXPOSURE_UPDATE", update: exposureUpdate },
-      state.settings,
-      now,
-    );
-
-    if (exposureUpdate.action === "session_reset") {
-      // Long absence — fresh session. No break.
-      state.timer = transitionTimer(state.timer, { type: "SESSION_RESET" }, state.settings, now);
-      this.diagnostics.record({ timestamp: now, kind: "long_absence_reset", reason: exposureUpdate.reason });
-      await saveTimer(state.timer);
-      this.diagnostics.noteTimer(state.timer);
-      await this.syncRuntime(state);
-      return;
-    }
-
-    if (exposureUpdate.action === "pause") {
-      // Regular absence — push timer forward, no break.
-      this.diagnostics.record({ timestamp: now, kind: "absence_detected", reason: exposureUpdate.reason });
-      await saveTimer(state.timer);
-      this.diagnostics.noteTimer(state.timer);
-      await this.syncRuntime(state);
-      return;
-    }
-
-    // --- Step 4: Check if exposure goal is met ---
-    if (!isExposureDue(state.timer)) {
-      // Not enough meaningful screen time yet — keep counting.
-      await saveTimer(state.timer);
-      this.diagnostics.noteTimer(state.timer);
-      await this.syncRuntime(state);
-      return;
-    }
-
-    // Exposure is due — transition to evaluating state.
-    state.timer = transitionTimer(state.timer, { type: "DUE" }, state.settings, now);
-
-    // --- Step 5: Context detection ---
-    const context = detectContext(snapshot, activeTab?.url, state.timer.status, access);
+    const tab = await this.foreground();
+    const { snapshot, access } = await this.content.getSnapshot(tab);
+    const context = detectContext(snapshot, tab?.url, timer.status, access);
+    const smart = this.content.enabled && settings.smartInterruptionEnabled;
+    const outside = !onSchedule(settings, new Date(now));
+    const presence =
+      outside || !tab || snapshot?.pageVisible === false
+        ? "absent"
+        : smart && snapshot
+          ? detectPresence(
+              now,
+              timer.exposureLastSampledAt,
+              timer.lastPresenceConfirmedAt,
+              snapshot,
+            )
+          : "present";
     this.diagnostics.noteContext(context);
-    this.diagnostics.setActiveTab(activeTab?.id);
+    this.diagnostics.notePresence(presence);
+    this.diagnostics.setActiveTab(tab?.id);
+    const update = computeExposureUpdate(timer, presence, now, settings);
+    const next = transitionTimer(timer, { type: "EXPOSURE_UPDATE", update }, settings, now);
+    next.holdReason = null;
+    state.timer = next;
 
-    // --- Step 6: Interruption decision ---
-    const decision = assessInterruption(
-      { 
-        presence, 
-        context, 
-        snapshot, 
-        sensitivity: state.settings.sensitivity,
-        maxDeferralStartedAt: state.timer.maxDeferralStartedAt,
-        returnGraceExpirationAt: state.timer.returnGraceExpirationAt
-      },
-      now,
-    );
-    this.diagnostics.recordDecision(decision);
-
-    switch (decision.action) {
-      case "session_reset":
-        state.timer = transitionTimer(state.timer, { type: "SESSION_RESET" }, state.settings, now);
-        this.diagnostics.record({ timestamp: now, kind: "long_absence_reset" });
-        break;
-
-      case "defer_absence":
-        // Push the timer forward; user is absent.
+    if (
+      outside ||
+      now - timer.exposureLastSampledAt >= ABSENCE_THRESHOLD_MS ||
+      presence === "long_absence" ||
+      (presence === "absent" && now - timer.lastPresenceConfirmedAt >= ABSENCE_THRESHOLD_MS)
+    ) {
+      state.timer = transitionTimer(next, { type: "SESSION_RESET" }, settings, now);
+      state.timer.holdReason = outside
+        ? "Outside work hours"
+        : presence === "absent"
+          ? "Away from browser"
+          : null;
+      state.timer.presenceState = outside || presence === "absent" ? "absent" : "present";
+    } else if (timer.holdReason === "Outside work hours") {
+      state.timer = transitionTimer(next, { type: "SESSION_RESET" }, settings, now);
+    } else if (presence === "absent" || !isExposureDue(next)) {
+      next.status = next.breakDeferredUntil ? "deferred" : "counting";
+      if (presence === "absent") next.holdReason = "Away from browser";
+    } else {
+      const decision = assessInterruption(
+        {
+          presence,
+          context,
+          snapshot: smart ? snapshot : null,
+          sensitivity: settings.sensitivity,
+          maxDeferralStartedAt: timer.maxDeferralStartedAt,
+          returnGraceExpirationAt: timer.returnGraceExpirationAt,
+        },
+        now,
+      );
+      this.diagnostics.recordDecision(decision);
+      let blocked = pageHoldReason(context, tab?.url, settings);
+      if (!this.content.enabled || !snapshot) blocked = "Toolbar reminder";
+      else if (!blocked && !snapshot.windowFocused) blocked = "Waiting for page focus";
+      else if (!blocked && decision.action !== "show_break") {
+        // Using the page while a prompt is open must not dismiss it.
+        if (timer.status !== "break_due" || decision.action !== "wait_for_pause")
+          blocked = "Waiting for a pause";
+      }
+      let delivered = false;
+      if (!blocked && (await this.foreground())?.id === tab?.id) {
+        state.timer = settings.promptFirst
+          ? { ...next, status: "break_due", nextEvaluationAt: now + MINUTE_MS }
+          : transitionTimer(next, { type: "START_BREAK" }, settings, now);
+        delivered = await this.content.show(state, tab);
+      }
+      if (!delivered) {
+        const evaluating = transitionTimer(next, { type: "DUE" }, settings, now);
         state.timer = transitionTimer(
-          state.timer,
-          { type: "WAIT_FOR_PAUSE", delayMs: decision.nextEvaluationMs },
-          state.settings,
+          evaluating,
+          { type: "WAIT_FOR_PAUSE", delayMs: Math.max(30000, decision.nextEvaluationMs) },
+          settings,
           now,
         );
-        this.diagnostics.record({ timestamp: now, kind: "absence_detected" });
-        break;
-
-      case "wait_for_context":
-      case "wait_for_pause":
-        state.timer = transitionTimer(
-          state.timer,
-          { type: "WAIT_FOR_PAUSE", delayMs: decision.nextEvaluationMs },
-          state.settings,
-          now,
-        );
-        await this.syncRuntime(state);
-        if (decision.action === "wait_for_pause") {
-          await this.content.setPauseReportingOnActiveTab(
-            state.settings.smartInterruptionEnabled,
-          );
-        }
-        await saveTimer(state.timer);
-        this.diagnostics.noteTimer(state.timer);
-        return;
-
-      case "show_break":
-        state.timer = transitionTimer(state.timer, { type: "START_BREAK" }, state.settings, now);
-        await saveTimer(state.timer);
-        this.diagnostics.noteTimer(state.timer);
-        await this.syncRuntime(state);
-        this.diagnostics.record({ timestamp: now, kind: "break_shown" });
-        await this.content.showOnActiveTab(state, true);
-        return;
-
-      case "continue":
-      default:
-        break;
+        state.timer.holdReason = blocked ?? "Toolbar reminder";
+      }
     }
-
     await saveTimer(state.timer);
-    this.diagnostics.noteTimer(state.timer);
     await this.syncRuntime(state);
   }
 
-  private async schedule(state: AppSnapshot): Promise<void> {
-    let when: number | null = null;
-    switch (state.timer.status) {
-      case "counting":
-      case "deferred":
-        when = state.timer.nextBreakDueAt;
-        break;
-      case "break_due":
-      case "evaluating":
-        when = Date.now() + 1_000;
-        break;
-      case "waiting_for_pause":
-        when = state.timer.nextEvaluationAt ?? Date.now() + 30_000;
+  private async syncActiveTab() {
+    const tab = await this.foreground();
+    this.diagnostics.setActiveTab(tab?.id);
+    if (tab?.id !== undefined) await this.content.ensureOnTab(tab.id, tab.url);
+    const state = await loadAppSnapshot();
+    if (state.timer.status === "break_active") {
+      await this.content.show(state, tab);
+    } else if (
+      ["break_due", "waiting_for_pause"].includes(state.timer.status) ||
+      (state.timer.holdReason === "Away from browser" && tab)
+    ) {
+      await this.evaluate(state);
+    }
+  }
+
+  private async schedule({ timer, settings }: AppSnapshot) {
+    const now = Date.now();
+    let when: number | null;
+    switch (timer.status) {
+      case "paused":
+        when = timer.resumeAt;
         break;
       case "break_active":
         when =
-          (state.timer.activeBreakStartedAt ?? Date.now()) +
-          state.settings.breakDurationSeconds * 1_000;
+          (timer.activeBreakStartedAt ?? now) +
+          (timer.activeDuration ?? settings.breakDurationSeconds) * 1000;
         break;
-      case "paused":
+      case "break_due":
+      case "waiting_for_pause":
+        when = Math.min(timer.nextEvaluationAt ?? now + MINUTE_MS, now + MINUTE_MS);
         break;
+      case "evaluating":
+        when = now;
+        break;
+      default:
+        // Sample well within both the absence threshold and the five-minute
+        // credit cap. Never push an existing sample later on a worker wake.
+        when =
+          timer.presenceState === "absent"
+            ? timer.exposureLastSampledAt + MINUTE_MS
+            : Math.min(timer.nextBreakDueAt, timer.exposureLastSampledAt + MINUTE_MS);
     }
+    if (timer.holdReason === "Outside work hours" && !onSchedule(settings, new Date(now)))
+      when = nextWorkStart(settings, new Date(now));
     const existing = await chrome.alarms.get(SCHEDULER_ALARM);
-    if (when !== null) {
-      const scheduledTime = Math.max(Date.now() + 500, when);
-      if (!existing || Math.abs(existing.scheduledTime - scheduledTime) > 250) {
-        await chrome.alarms.create(SCHEDULER_ALARM, { when: scheduledTime });
-      }
-    } else if (existing) {
-      await chrome.alarms.clear(SCHEDULER_ALARM);
+    if (when === null) {
+      if (existing) await chrome.alarms.clear(SCHEDULER_ALARM);
+      return;
+    }
+    if (
+      !existing ||
+      (Math.abs(existing.scheduledTime - when) > 1000 &&
+        !(
+          existing.scheduledTime >= now &&
+          existing.scheduledTime <= now + 30000 &&
+          when <= now + 30000
+        ))
+    ) {
+      await chrome.alarms.create(SCHEDULER_ALARM, { when: Math.max(now + 500, when) });
     }
   }
 
-  private async syncRuntime(state: AppSnapshot): Promise<void> {
+  private async syncRuntime(state: AppSnapshot) {
+    const { timer, settings } = state;
+    this.diagnostics.noteTimer(timer);
+    const tab = await this.foreground();
     await Promise.all([
       this.schedule(state),
-      this.updateAction(state.timer),
-      this.content.setPauseReportingOnActiveTab(
-        state.settings.smartInterruptionEnabled && state.timer.status === "waiting_for_pause",
-      ),
+      this.updateAction(timer),
+      !["break_due", "break_active"].includes(timer.status)
+        ? this.content.hideSurface()
+        : undefined,
+      this.content.enabled && tab?.id !== undefined
+        ? this.content.setPauseReportingOnTab(
+            tab.id,
+            settings.smartInterruptionEnabled &&
+              timer.status === "waiting_for_pause" &&
+              timer.holdReason === "Waiting for a pause",
+          )
+        : undefined,
     ]);
   }
 
-  private async syncActiveTab(): Promise<void> {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tab?.id !== undefined) await this.onTabActivated(tab.id);
-  }
-
-  private async onTabActivated(tabId: number): Promise<void> {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    await this.content.ensureOnTab(tabId, tab?.url);
-    this.diagnostics.setActiveTab(tabId);
-    const state = await loadAppSnapshot();
-    await Promise.all([
-      this.content.showOnTab(tabId, state),
-      this.content.setPauseReportingOnTab(
-        tabId,
-        state.settings.smartInterruptionEnabled && state.timer.status === "waiting_for_pause",
-      ),
-    ]);
-  }
-
-  /**
-   * Handle a tab completing navigation (SPA, reload, cross-origin, back/forward).
-   * The content script's previous context is torn down by the browser; a fresh
-   * CONTENT_HELLO handshake will arrive from the new page context.
-   *
-   * We only need to pre-inject if site access is granted and the new URL is injectable.
-   */
-  private async onTabNavigated(tabId: number, url?: string): Promise<void> {
-    this.diagnostics.record({ timestamp: Date.now(), kind: "tab_navigated", tabId, url });
-
-    // Forget the old script instance — a new CONTENT_HELLO will re-register it.
-    // Do NOT call forgetTab() here because the tab still exists; just mark disconnected.
-    const existing = this.content.getTabRecord(tabId);
-    if (existing) existing.connected = false;
-
-    // Attempt injection on the new URL (will skip if restricted).
-    await this.content.ensureOnTab(tabId, url);
-
-    const state = await loadAppSnapshot();
-    await Promise.all([
-      this.content.showOnTab(tabId, state),
-      this.content.setPauseReportingOnTab(
-        tabId,
-        state.settings.smartInterruptionEnabled && state.timer.status === "waiting_for_pause",
-      ),
-    ]);
-  }
-
-  private async updateAction(timer: TimerState): Promise<void> {
-    const labels: Partial<Record<TimerState["status"], string>> = {
-      paused: "Paused",
-      waiting_for_pause: "Waiting for a natural pause",
-      break_active: "Break in progress",
-    };
-    const badge = timer.status === "paused" ? "II" : "";
+  private async updateAction(timer: TimerState) {
+    const due = ["break_due", "waiting_for_pause"].includes(timer.status);
+    const badge =
+      timer.status === "paused" ? "II" : due ? "Rest" : timer.status === "break_active" ? "•" : "";
+    const label =
+      timer.holdReason ??
+      (timer.status === "paused"
+        ? "Paused"
+        : due
+          ? "Break ready"
+          : timer.status === "break_active"
+            ? "Break in progress"
+            : "");
     await Promise.all([
       chrome.action.setBadgeText({ text: badge }),
-      chrome.action.setBadgeBackgroundColor({ color: "#7DB7D8" }),
-      chrome.action.setTitle({ title: labels[timer.status] ?? "BlinkBreak" }),
+      chrome.action.setBadgeBackgroundColor({ color: "#563fa5" }),
+      chrome.action.setTitle({ title: label ? "BlinkBreak · " + label : "BlinkBreak" }),
     ]);
   }
 }

@@ -8,7 +8,9 @@ function installStorageMock(initial: Record<string, unknown> = {}) {
     storage: {
       local: {
         async get(keys: string[]) {
-          return Object.fromEntries(keys.filter((key) => key in values).map((key) => [key, values[key]]));
+          return Object.fromEntries(
+            keys.filter((key) => key in values).map((key) => [key, values[key]]),
+          );
         },
         async set(update: Record<string, unknown>) {
           Object.assign(values, update);
@@ -51,6 +53,16 @@ describe("local storage", () => {
 
     const restored = await loadAppSnapshotForStartup(now);
     expect(restored.needsPersistence).toBe(false);
+  });
+
+  it("rolls yesterday into the six-day archive and drops older totals", async () => {
+    const now = new Date(2026, 2, 10, 12);
+    const yesterday = createDefaultStats(new Date(2026, 2, 9));
+    const old = createDefaultStats(new Date(2026, 2, 3));
+    installStorageMock({ stats: { ...yesterday, completed: 3 }, history: [old] });
+    const { state } = await loadAppSnapshotForStartup(now.getTime());
+    expect(state.stats.completed).toBe(0);
+    expect(state.history).toEqual([{ ...yesterday, completed: 3 }]);
   });
 
   it("marks missing or repaired startup state for persistence", async () => {

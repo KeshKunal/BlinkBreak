@@ -13,6 +13,12 @@ export const DEFAULT_SETTINGS: UserSettings = {
   theme: "system",
   dailyGoal: 8,
   onboardingComplete: false,
+  promptFirst: true,
+  workHours: false,
+  workStart: "09:00",
+  workEnd: "18:00",
+  weekdaysOnly: false,
+  quietSites: [],
 };
 
 export function localDateKey(now = new Date()): string {
@@ -22,13 +28,13 @@ export function localDateKey(now = new Date()): string {
   return `${year}-${month}-${day}`;
 }
 
-export function createDefaultTimer(
-  now = Date.now(),
-  settings = DEFAULT_SETTINGS,
-): TimerState {
+export function createDefaultTimer(now = Date.now(), settings = DEFAULT_SETTINGS): TimerState {
   const goalMs = settings.breakIntervalMinutes * MINUTE_MS;
   return {
     status: "counting",
+    resumeAt: null,
+    holdReason: null,
+    activeDuration: null,
     sessionStartedAt: now,
     lastBreakCompletedAt: null,
     nextBreakDueAt: now + goalMs,

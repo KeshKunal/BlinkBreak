@@ -1,379 +1,590 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useState, useEffect, useRef, type ReactNode } from "react";
 import {
-  Activity,
-  BarChart3,
-  Check,
-  Clock3,
-  Eye,
-  Gauge,
-  LockKeyhole,
+  CalendarClock,
+  Bell,
   Palette,
-  ShieldCheck,
+  ChartNoAxesColumn,
+  LockKeyhole,
+  Play,
+  Check,
+  X,
+  Sun,
+  Moon,
+  Monitor,
+  Eye,
+  Timer,
+  Minus,
+  Plus,
+  AlarmClock,
+  AudioLines,
   Sparkles,
-  TimerReset,
+  SlidersHorizontal,
+  Clock3,
+  Coffee,
+  type LucideIcon,
 } from "lucide-react";
-import { Brand } from "../shared/components/Brand";
-import { Button } from "../shared/components/Button";
+import { Brand, Loading } from "../shared/components/Brand";
 import { Toggle } from "../shared/components/Toggle";
-import { sendRequest } from "../shared/messages";
-import { hasSiteAccess, removeSiteAccess, requestSiteAccess } from "../shared/site-access";
-import { applyAnimationPreference, applyTheme } from "../shared/theme";
-import type {
-  AnimationPreference,
-  AppSnapshot,
-  Sensitivity,
-  ThemePreference,
-  UserSettings,
-} from "../shared/types";
-import { usePageVisibilityLifecycle } from "../shared/use-page-visibility";
+import { useApp } from "../shared/use-app";
+import { localDateKey } from "../shared/defaults";
+import { duration, normalizeDomain } from "../shared/routine";
+import { chime } from "../shared/chime";
 
-import { loadAppSnapshot } from "../shared/storage";
+import type { AppSnapshot, UserSettings } from "../shared/types";
 
-type SaveState = "idle" | "saving" | "saved" | "error";
+const pages = [
+  ["schedule", "Break schedule", CalendarClock, "Choose when to pause and how long to rest."],
+  ["reminders", "Reminders", Bell, "Decide how BlinkBreak gets your attention."],
+  ["appearance", "Look & sound", Palette, "Make breaks comfortable in your workspace."],
+  ["activity", "Your activity", ChartNoAxesColumn, "A week of small moments away from the screen."],
+] as const;
+
+const presets = [
+  ["Frequent", 15, 20, Clock3],
+  ["20-20-20", 20, 20, Eye],
+  ["Long focus", 30, 60, Coffee],
+] as const;
 
 export function App() {
-  usePageVisibilityLifecycle();
-  const [state, setState] = useState<AppSnapshot | null>(null);
-  const [siteAccess, setSiteAccess] = useState(false);
-  const [saveState, setSaveState] = useState<SaveState>("idle");
-  const [permissionNote, setPermissionNote] = useState<string | null>(null);
-  const saveResetTimer = useRef<number | undefined>(undefined);
-  const theme = state?.settings.theme;
-  const animationPreference = state?.settings.animationPreference;
-
-  const load = useCallback(async () => {
-    const access = await hasSiteAccess().catch(() => false);
-    setSiteAccess(access);
-    try {
-      const response = await sendRequest({ type: "GET_APP_STATE" }).catch(() => null);
-      if (response?.ok && response?.state) {
-        setState(response.state);
-        return;
-      }
-    } catch {
-      // Background message optional failure handler
-    }
-    const fallback = await loadAppSnapshot().catch(() => null);
-    if (fallback) setState(fallback);
+  const { state, error, saved, access, update, changeAccess, busy } = useApp();
+  const [hash, setHash] = useState(location.hash.slice(1));
+  const [preview, setPreview] = useState(false);
+  useEffect(() => {
+    const change = () => {
+      setHash(location.hash.slice(1));
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener("hashchange", change);
+    return () => window.removeEventListener("hashchange", change);
   }, []);
-
-  useEffect(() => {
-    const initial = window.setTimeout(() => void load(), 0);
-    const onStorage = (
-      changes: Record<string, chrome.storage.StorageChange>,
-      areaName: string,
-    ) => {
-      if (
-        areaName === "local" &&
-        ["settings", "timer", "stats"].some((key) => Object.hasOwn(changes, key))
-      ) {
-        void load().catch(() => undefined);
-      }
-    };
-    if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
-      chrome.storage.onChanged.addListener(onStorage);
-    }
-    return () => {
-      window.clearTimeout(initial);
-      if (typeof chrome !== "undefined" && chrome.storage?.onChanged) {
-        chrome.storage.onChanged.removeListener(onStorage);
-      }
-      if (saveResetTimer.current !== undefined) window.clearTimeout(saveResetTimer.current);
-    };
-  }, [load]);
-
-  useEffect(() => {
-    if (!theme || !animationPreference) return;
-    applyTheme(theme);
-    applyAnimationPreference(animationPreference);
-  }, [animationPreference, theme]);
-
-  const update = async (patch: Partial<UserSettings>) => {
-    if (!state) return;
-    const previous = state;
-    setState({ ...state, settings: { ...state.settings, ...patch } });
-    setSaveState("saving");
-    try {
-      const response = await sendRequest({ type: "UPDATE_SETTINGS", patch });
-      if (!response.ok || !response.state) throw new Error("Save failed");
-      setState(response.state);
-      setSaveState("saved");
-      if (saveResetTimer.current !== undefined) window.clearTimeout(saveResetTimer.current);
-      saveResetTimer.current = window.setTimeout(() => {
-        saveResetTimer.current = undefined;
-        setSaveState("idle");
-      }, 1_800);
-    } catch {
-      if (saveResetTimer.current !== undefined) window.clearTimeout(saveResetTimer.current);
-      saveResetTimer.current = undefined;
-      setState(previous);
-      setSaveState("error");
-    }
-  };
-
-  const toggleAdaptive = async (enabled: boolean) => {
-    if (enabled && !siteAccess) {
-      const granted = await requestSiteAccess().catch(() => false);
-      setSiteAccess(granted);
-      if (!granted) {
-        setPermissionNote("Smart timing stays off until you choose to allow page activity access.");
-        return;
-      }
-      setPermissionNote(null);
-    }
-    await update({ smartInterruptionEnabled: enabled });
-  };
-
-  const revokeAccess = async () => {
-    await update({ smartInterruptionEnabled: false });
-    const removed = await removeSiteAccess().catch(() => false);
-    if (removed) {
-      setSiteAccess(false);
-      setPermissionNote("Page access removed. BlinkBreak now runs as a fixed local timer.");
-    }
-  };
-
-  if (!state) {
-    return <main className="loading-screen"><span className="loading-dot" /></main>;
-  }
-
-  const averageInterval = state.stats.completed > 0
-    ? Math.round(state.stats.totalCompletedIntervalMs / state.stats.completed / 60_000)
-    : null;
-  const longestMinutes = Math.round(state.stats.longestUninterruptedMs / 60_000);
-  const breakTime = state.stats.totalBreakSeconds < 60
-    ? `${Math.round(state.stats.totalBreakSeconds)}s`
-    : `${Math.round(state.stats.totalBreakSeconds / 60)}m`;
-
+  if (!state) return <Loading error={error} />;
+  const [section, title, , subtitle] = pages.find((p) => p[0] === hash) ?? pages[0];
+  const { settings: s } = state;
+  const toggle = (key: keyof UserSettings, label: string, disabled = false) => (
+    <Toggle
+      label={label}
+      checked={!!s[key]}
+      disabled={disabled}
+      onChange={(checked) => void update({ [key]: checked })}
+    />
+  );
   return (
-    <div className="settings-layout">
-      <aside className="settings-sidebar">
+    <div className="settings">
+      <aside>
         <Brand />
-        <nav aria-label="Settings sections">
-          <a href="#schedule"><Clock3 /> Break schedule</a>
-          <a href="#interruption"><Activity /> Smart timing</a>
-          <a href="#experience"><Palette /> Experience</a>
-          <a href="#privacy"><ShieldCheck /> Privacy</a>
-          <a href="#statistics"><BarChart3 /> Today</a>
+        <nav aria-label="Settings">
+          {pages.map(([id, name, Icon]) => (
+            <a href={"#" + id} key={id} aria-current={id === section ? "page" : undefined}>
+              <Icon />
+              {name}
+            </a>
+          ))}
         </nav>
-        <div className="sidebar-trust">
-          <LockKeyhole />
-          <p><strong>Local by design</strong><span>No account. No cloud. No tracking.</span></p>
-        </div>
+        <footer>
+          <LockKeyhole /> Stored on this device
+          <small>BlinkBreak v{chrome.runtime.getManifest().version}</small>
+        </footer>
       </aside>
-
-      <main className="settings-main">
-        <header className="settings-header">
+      <main>
+        <header>
           <div>
-            <p className="settings-kicker">SETTINGS</p>
-            <h1>Make your rhythm feel natural.</h1>
-            <p>Small adjustments, quieter interruptions, and no pressure.</p>
+            <h1>{title}</h1>
+            <p>{subtitle}</p>
           </div>
-          <div className={`save-state save-${saveState}`} aria-live="polite">
-            {saveState === "saving" && "Saving…"}
-            {saveState === "saved" && <><Check /> Saved locally</>}
-            {saveState === "error" && "Couldn't save — try again"}
-          </div>
+          <small role="status">
+            <Check />
+            {busy ? "Saving…" : saved ? "Saved" : "Auto-save on"}
+          </small>
         </header>
-
-        <SettingsSection
-          id="schedule"
-          icon={<Clock3 />}
-          eyebrow="BREAK SCHEDULE"
-          title="A rhythm you can keep"
-          description="Choose a gentle cadence. Smart timing may wait beyond it when you're busy."
-        >
-          <SettingRow title="Time between breaks" description="When BlinkBreak begins looking for a pause.">
-            <ChoiceGroup
-              label="Break interval"
-              value={state.settings.breakIntervalMinutes}
-              options={[10, 15, 20, 25]}
-              suffix="min"
-              onChange={(value) => void update({ breakIntervalMinutes: value })}
-            />
-            <NumberSetting
-              label="Custom interval"
-              value={state.settings.breakIntervalMinutes}
-              min={5}
-              max={120}
-              suffix="min"
-              onCommit={(value) => void update({ breakIntervalMinutes: value })}
-            />
-          </SettingRow>
-          <SettingRow title="Break length" description="Long enough to reset, short enough to repeat.">
-            <ChoiceGroup
-              label="Break duration"
-              value={state.settings.breakDurationSeconds}
-              options={[10, 20, 30, 45]}
-              suffix="sec"
-              onChange={(value) => void update({ breakDurationSeconds: value })}
-            />
-            <NumberSetting
-              label="Custom duration"
-              value={state.settings.breakDurationSeconds}
-              min={10}
-              max={120}
-              suffix="sec"
-              onCommit={(value) => void update({ breakDurationSeconds: value })}
-            />
-          </SettingRow>
-          <SettingRow title="Gentle daily target" description="A progress guide, never a streak or score.">
-            <NumberSetting
-              label="Daily break target"
-              value={state.settings.dailyGoal}
-              min={1}
-              max={24}
-              suffix="breaks"
-              onCommit={(value) => void update({ dailyGoal: value })}
-            />
-          </SettingRow>
-        </SettingsSection>
-
-        <SettingsSection
-          id="interruption"
-          icon={<Sparkles />}
-          eyebrow="SMART TIMING"
-          title="Helpful, not interruptive"
-          description="BlinkBreak reads the moment, not the page."
-        >
-          <SettingRow
-            title="Wait for a natural pause"
-            description={siteAccess ? "Uses interaction timing, focus, fullscreen, and media state." : "Enable optional page access to find quiet moments."}
-            action={<Toggle checked={state.settings.smartInterruptionEnabled && siteAccess} onChange={(value) => void toggleAdaptive(value)} label="Wait for a natural pause" />}
-          />
-          {permissionNote && <div className="inline-note" role="status">{permissionNote}</div>}
-          <SettingRow title="Pause sensitivity" description="Higher sensitivity waits through more kinds of activity.">
-            <TextChoiceGroup<Sensitivity>
-              label="Pause sensitivity"
-              value={state.settings.sensitivity}
-              options={[
-                { value: "low", label: "Relaxed" },
-                { value: "balanced", label: "Balanced" },
-                { value: "high", label: "Cautious" },
-              ]}
-              disabled={!state.settings.smartInterruptionEnabled || !siteAccess}
-              onChange={(value) => void update({ sensitivity: value })}
-            />
-          </SettingRow>
-          <SettingRow title="Default delay" description="The one-click Later choice on a break prompt.">
-            <ChoiceGroup
-              label="Default delay"
-              value={state.settings.defaultDeferralMinutes}
-              options={[1, 5, 10]}
-              suffix="min"
-              onChange={(value) => void update({ defaultDeferralMinutes: value })}
-            />
-          </SettingRow>
-        </SettingsSection>
-
-        <SettingsSection
-          id="experience"
-          icon={<Palette />}
-          eyebrow="EXPERIENCE"
-          title="Calm in every mode"
-          description="Keep the signature feeling, or make it almost still."
-        >
-          <SettingRow
-            title="Soft chime"
-            description="A quiet two-note cue when a break begins. Off by default."
-            action={<Toggle checked={state.settings.soundEnabled} onChange={(value) => void update({ soundEnabled: value })} label="Soft break chime" />}
-          />
-          <SettingRow title="Theme" description="System follows your browser and operating system.">
-            <TextChoiceGroup<ThemePreference>
-              label="Color theme"
-              value={state.settings.theme}
-              options={[
-                { value: "system", label: "System" },
-                { value: "light", label: "Light" },
-                { value: "dark", label: "Dark" },
-              ]}
-              onChange={(value) => void update({ theme: value })}
-            />
-          </SettingRow>
-          <SettingRow title="Motion" description="Reduced removes breathing and decorative transitions.">
-            <TextChoiceGroup<AnimationPreference>
-              label="Animation preference"
-              value={state.settings.animationPreference}
-              options={[
-                { value: "system", label: "System" },
-                { value: "full", label: "Gentle" },
-                { value: "reduced", label: "Reduced" },
-              ]}
-              onChange={(value) => void update({ animationPreference: value })}
-            />
-          </SettingRow>
-        </SettingsSection>
-
-        <section className="privacy-panel" id="privacy">
-          <div className="privacy-mark"><ShieldCheck /></div>
-          <div>
-            <p className="settings-kicker">PRIVACY</p>
-            <h2>Your work stays yours.</h2>
-            <p>BlinkBreak processes activity signals locally on your device. It does not record keystrokes, typed content, screenshots, page content, URLs, or browsing history.</p>
-            <div className="privacy-points">
-              <span><Check /> No account</span>
-              <span><Check /> No analytics</span>
-              <span><Check /> Works offline</span>
+        {error && (
+          <p role="alert" className="error">
+            {error}
+          </p>
+        )}
+        {section === "schedule" && (
+          <>
+            <section className="lake banner">
+              <strong>
+                {s.breakDurationSeconds} sec <span>every</span> {s.breakIntervalMinutes} min
+              </strong>
+              <button className="secondary" onClick={() => setPreview(true)}>
+                <Play />
+                Preview break
+              </button>
+            </section>
+            <h2>Routine</h2>
+            <div className="presets">
+              {presets.map(([name, interval, seconds, Icon]) => (
+                <button
+                  key={name}
+                  aria-pressed={
+                    s.breakIntervalMinutes === interval && s.breakDurationSeconds === seconds
+                  }
+                  onClick={() =>
+                    void update({ breakIntervalMinutes: interval, breakDurationSeconds: seconds })
+                  }
+                >
+                  <Icon />
+                  <span>
+                    {name}
+                    <small>
+                      {interval} min · {seconds} sec
+                    </small>
+                  </span>
+                  <Check />
+                </button>
+              ))}
             </div>
-            {siteAccess && (
-              <Button variant="secondary" onClick={() => void revokeAccess()}>Remove page access</Button>
-            )}
-          </div>
-        </section>
-
-        <section className="stats-section" id="statistics">
-          <div className="section-intro">
-            <span className="section-icon"><BarChart3 /></span>
-            <div><p className="settings-kicker">TODAY</p><h2>A quiet summary</h2><p>Useful context without competition.</p></div>
-          </div>
-          <div className="stats-grid">
-            <Stat icon={<Eye />} value={String(state.stats.completed)} label="Breaks completed" />
-            <Stat icon={<TimerReset />} value={breakTime} label="Time looking away" />
-            <Stat icon={<Gauge />} value={averageInterval ? `${averageInterval}m` : "—"} label="Average interval" />
-            <Stat icon={<Activity />} value={String(state.stats.deferred)} label="Breaks deferred" />
-            <Stat icon={<Sparkles />} value={String(state.stats.focusSessions)} label="Focus sessions" />
-            <Stat icon={<Clock3 />} value={longestMinutes ? `${longestMinutes}m` : "—"} label="Longest session" />
-          </div>
-          <p className="stats-footnote">{longestMinutes > 0 ? `Longest uninterrupted session today: ${longestMinutes} min.` : "Your first completed break will add detail here."}</p>
-        </section>
-
-        <footer className="settings-footer"><Brand /><span>BlinkBreak 1.0 · Local-first by design</span></footer>
+            <section className="card">
+              <Row
+                icon={Timer}
+                title="Break every"
+                detail="Changing the interval starts a fresh timer."
+              >
+                <Stepper
+                  label="Interval in minutes"
+                  value={s.breakIntervalMinutes}
+                  min={5}
+                  max={120}
+                  suffix="min"
+                  onSave={(value) => void update({ breakIntervalMinutes: value })}
+                />
+              </Row>
+              <Row icon={Eye} title="Rest for">
+                <Stepper
+                  label="Break length in seconds"
+                  value={s.breakDurationSeconds}
+                  min={10}
+                  max={120}
+                  suffix="sec"
+                  onSave={(value) => void update({ breakDurationSeconds: value })}
+                />
+              </Row>
+            </section>
+            <h2>Working hours</h2>
+            <section className="card">
+              <Row
+                icon={CalendarClock}
+                title="Limit reminders to working hours"
+                detail="Start fresh each workday, in your local time."
+              >
+                {toggle("workHours", "Limit reminders to working hours")}
+              </Row>
+              {s.workHours && (
+                <>
+                  <Row
+                    title="From / to"
+                    detail={
+                      s.workStart === s.workEnd
+                        ? "All day"
+                        : s.workStart > s.workEnd
+                          ? "Ends the following day."
+                          : undefined
+                    }
+                  >
+                    <div className="hours">
+                      {(["workStart", "workEnd"] as const).map((k) => (
+                        <input
+                          type="time"
+                          key={s[k] + k}
+                          aria-label={k === "workStart" ? "Start time" : "End time"}
+                          defaultValue={s[k]}
+                          onBlur={(e) => {
+                            if (e.target.value) void update({ [k]: e.target.value });
+                            else e.target.value = s[k];
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </Row>
+                  <Row title="Monday to Friday only">
+                    {toggle("weekdaysOnly", "Monday to Friday only")}
+                  </Row>
+                </>
+              )}
+            </section>
+          </>
+        )}
+        {section === "reminders" && (
+          <>
+            <section className="card permission">
+              <Row
+                icon={Bell}
+                title="On-page reminders"
+                detail={
+                  access
+                    ? "Enabled on regular websites. Turn off to remove site access."
+                    : "Allow site access for reminders on regular web pages. Otherwise pin BlinkBreak and watch for the Rest badge."
+                }
+              >
+                <Toggle
+                  label="On-page reminders"
+                  checked={access}
+                  disabled={busy}
+                  onChange={(value) => void changeAccess(value)}
+                />
+              </Row>
+            </section>
+            <h2>Delivery</h2>
+            <section className="card">
+              <Row
+                icon={SlidersHorizontal}
+                title="Reminder style"
+                detail={
+                  s.promptFirst
+                    ? "A small corner prompt waits for you to start."
+                    : "The break covers the page as soon as it’s ready."
+                }
+              >
+                <Choices
+                  disabled={!access}
+                  label="Reminder style"
+                  options={["Ask first", "Automatic"]}
+                  index={s.promptFirst ? 0 : 1}
+                  select={(i) => void update({ promptFirst: i === 0 })}
+                />
+              </Row>
+              <Row icon={AlarmClock} title="Snooze for" detail="Escape also snoozes an open break.">
+                <Stepper
+                  value={s.defaultDeferralMinutes}
+                  label="Snooze in minutes"
+                  min={1}
+                  max={30}
+                  suffix="min"
+                  onSave={(n) => void update({ defaultDeferralMinutes: n })}
+                />
+              </Row>
+              <Row
+                icon={Sparkles}
+                title="Smart timing"
+                detail="Wait for a lull in typing or scrolling. Uses local event timing and counts, never what you type."
+              >
+                {toggle("smartInterruptionEnabled", "Smart timing", !access)}
+              </Row>
+              {access && s.smartInterruptionEnabled && (
+                <Row title="Sensitivity" detail="Higher sensitivity waits through more activity.">
+                  <Choices
+                    label="Sensitivity"
+                    options={["Low", "Balanced", "High"]}
+                    index={["low", "balanced", "high"].indexOf(s.sensitivity)}
+                    select={(i) =>
+                      void update({ sensitivity: (["low", "balanced", "high"] as const)[i] })
+                    }
+                  />
+                </Row>
+              )}
+            </section>
+            <h2>Quiet sites</h2>
+            <section className="card sites">
+              <p>
+                We hold page reminders on known meeting sites, during detected video playback and in
+                full screen. Add other sites here, including their subdomains.
+              </p>
+              <QuietSites sites={s.quietSites} save={(quietSites) => update({ quietSites })} />
+            </section>
+          </>
+        )}
+        {section === "appearance" && (
+          <>
+            <section className="lake banner">
+              <strong>Look far away.</strong>
+              <button className="secondary" onClick={() => setPreview(true)}>
+                <Play />
+                Preview break
+              </button>
+            </section>
+            <h2>Theme</h2>
+            <div className="presets">
+              {(
+                [
+                  ["system", "System", Monitor],
+                  ["light", "Light", Sun],
+                  ["dark", "Dark", Moon],
+                ] as const
+              ).map(([id, name, Icon]) => (
+                <button
+                  key={id}
+                  aria-pressed={s.theme === id}
+                  onClick={() => void update({ theme: id })}
+                >
+                  <Icon />
+                  {name}
+                  <Check />
+                </button>
+              ))}
+            </div>
+            <section className="card">
+              <Row title="Motion" detail="Applies to transitions and the break screen.">
+                <Choices
+                  label="Motion"
+                  index={["system", "full", "reduced"].indexOf(s.animationPreference)}
+                  options={["System", "Full", "Reduced"]}
+                  select={(i) =>
+                    void update({
+                      animationPreference: (["system", "full", "reduced"] as const)[i],
+                    })
+                  }
+                />
+              </Row>
+              <Row
+                icon={AudioLines}
+                title="End chime"
+                detail="A soft cue when you can look back. Some sites block audio."
+              >
+                <div className="hours">
+                  <button className="link" onClick={chime}>
+                    Test sound
+                  </button>
+                  {toggle("soundEnabled", "End chime")}
+                </div>
+              </Row>
+            </section>
+          </>
+        )}
+        {section === "activity" && <Activity state={state} update={update} />}
       </main>
+      {preview && <Preview settings={s} close={() => setPreview(false)} />}
     </div>
   );
 }
 
-function SettingsSection({ id, icon, eyebrow, title, description, children }: { id: string; icon: ReactNode; eyebrow: string; title: string; description: string; children: ReactNode }) {
+function Preview({ settings, close }: { settings: UserSettings; close: () => void }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    dialog.current?.showModal();
+  }, []);
   return (
-    <section className="settings-section" id={id}>
-      <div className="section-intro"><span className="section-icon">{icon}</span><div><p className="settings-kicker">{eyebrow}</p><h2>{title}</h2><p>{description}</p></div></div>
-      <div className="settings-card card">{children}</div>
-    </section>
+    <dialog className="preview" ref={dialog} onClose={close}>
+      <div className="lake" />
+      <div>
+        <small>Break preview</small>
+        <h2>Look into the distance.</h2>
+        <p>Find something far away and let your shoulders drop.</p>
+        <strong>{duration(settings.breakDurationSeconds)}</strong>
+        <button className="primary" onClick={close}>
+          Close preview
+        </button>
+      </div>
+    </dialog>
   );
 }
 
-function SettingRow({ title, description, action, children }: { title: string; description: string; action?: ReactNode; children?: ReactNode }) {
+function Row({
+  title,
+  icon: Icon,
+  detail,
+  children,
+}: {
+  title: string;
+  icon?: LucideIcon;
+  detail?: string;
+  children: ReactNode;
+}) {
   return (
-    <div className="setting-row">
-      <div className="setting-copy"><strong>{title}</strong><span>{description}</span></div>
-      {action && <div className="setting-action">{action}</div>}
-      {children && <div className="setting-controls">{children}</div>}
+    <div className="row">
+      <div>
+        {Icon && <Icon />}
+        <div>
+          <strong>{title}</strong>
+          {detail && <p>{detail}</p>}
+        </div>
+      </div>
+      {children}
     </div>
   );
 }
 
-function ChoiceGroup({ label, value, options, suffix, onChange }: { label: string; value: number; options: number[]; suffix: string; onChange: (value: number) => void }) {
-  return <div className="choice-group" role="group" aria-label={label}>{options.map((option) => <button type="button" className={value === option ? "selected" : ""} aria-pressed={value === option} key={option} onClick={() => onChange(option)}>{option} <small>{suffix}</small></button>)}</div>;
+function Stepper({
+  value,
+  min,
+  max,
+  label,
+  suffix,
+  onSave,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  label: string;
+  suffix: string;
+  onSave: (n: number) => void;
+}) {
+  return (
+    <div className="stepper">
+      <button
+        disabled={value <= min}
+        aria-label={"Decrease " + label}
+        onClick={() => onSave(value - 1)}
+      >
+        <Minus />
+      </button>
+      <label>
+        <input
+          key={value}
+          type="number"
+          aria-label={label}
+          min={min}
+          max={max}
+          defaultValue={value}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+          onBlur={(e) => {
+            const n = Math.round(
+              Math.min(max, Math.max(min, e.currentTarget.valueAsNumber || value)),
+            );
+            e.currentTarget.value = String(n);
+            if (n !== value) onSave(n);
+          }}
+        />
+        {suffix}
+      </label>
+      <button
+        disabled={value >= max}
+        aria-label={"Increase " + label}
+        onClick={() => onSave(value + 1)}
+      >
+        <Plus />
+      </button>
+    </div>
+  );
 }
 
-function TextChoiceGroup<T extends string>({ label, value, options, disabled = false, onChange }: { label: string; value: T; options: { value: T; label: string }[]; disabled?: boolean; onChange: (value: T) => void }) {
-  return <div className="choice-group text-choices" role="group" aria-label={label}>{options.map((option) => <button type="button" disabled={disabled} className={value === option.value ? "selected" : ""} aria-pressed={value === option.value} key={option.value} onClick={() => onChange(option.value)}>{option.label}</button>)}</div>;
+function Choices({
+  label,
+  index,
+  options,
+  select,
+  disabled,
+}: {
+  label: string;
+  index: number;
+  options: string[];
+  select: (n: number) => void;
+  disabled?: boolean;
+}) {
+  return (
+    <div className="choice" role="group" aria-label={label}>
+      {options.map((name, i) => (
+        <button key={name} disabled={disabled} aria-pressed={index === i} onClick={() => select(i)}>
+          {name}
+        </button>
+      ))}
+    </div>
+  );
 }
 
-function NumberSetting({ label, value, min, max, suffix, onCommit }: { label: string; value: number; min: number; max: number; suffix: string; onCommit: (value: number) => void }) {
-  return <label className="number-setting"><span className="sr-only">{label}</span><input key={value} type="number" defaultValue={value} min={min} max={max} onBlur={(event) => onCommit(Math.min(max, Math.max(min, Number(event.currentTarget.value) || value)))} /><span>{suffix}</span></label>;
+function QuietSites({
+  sites,
+  save,
+}: {
+  sites: string[];
+  save: (sites: string[]) => Promise<boolean>;
+}) {
+  const [error, setError] = useState("");
+  return (
+    <>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          const form = e.currentTarget,
+            host = normalizeDomain(new FormData(form).get("domain"));
+          if (!host || (!host.includes(".") && host !== "localhost"))
+            return setError("Enter a website such as example.com.");
+          if (sites.includes(host)) return setError("This site is already in the list.");
+          if (sites.length >= 100) return setError("Remove a site before adding another.");
+          setError("");
+          if (await save([...sites, host])) form.reset();
+        }}
+      >
+        <input name="domain" required placeholder="example.com" aria-label="Quiet website" />
+        <button className="primary">
+          <Plus />
+          Add site
+        </button>
+      </form>
+      {error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )}
+      {sites.map((site) => (
+        <div className="domain" key={site}>
+          {site}
+          <button
+            className="icon"
+            aria-label={"Remove " + site}
+            onClick={() => void save(sites.filter((x) => x !== site))}
+          >
+            <X />
+          </button>
+        </div>
+      ))}
+    </>
+  );
 }
 
-function Stat({ icon, value, label }: { icon: ReactNode; value: string; label: string }) {
-  return <article className="stat-card"><span>{icon}</span><strong>{value}</strong><small>{label}</small></article>;
+function Activity({
+  state,
+  update,
+}: {
+  state: AppSnapshot;
+  update: (patch: Partial<UserSettings>) => Promise<boolean>;
+}) {
+  const { history = [], stats, settings } = state;
+  const week = Array.from({ length: 7 }, (_, i) => {
+    const date = new Date();
+    date.setDate(date.getDate() - 6 + i);
+    return {
+      label: i === 6 ? "Today" : date.toLocaleDateString(undefined, { weekday: "short" }),
+      stats: [...history, stats].find((day) => day.date === localDateKey(date)),
+    };
+  });
+  const max = Math.max(settings.dailyGoal, ...week.map((d) => d.stats?.completed ?? 0));
+  return (
+    <>
+      <section className="card activity">
+        <div className="numbers">
+          <div>
+            <small>Breaks today</small>
+            <strong>
+              {stats.completed} / {settings.dailyGoal}
+            </strong>
+          </div>
+          <div>
+            <small>Time rested</small>
+            <strong>{duration(stats.totalBreakSeconds)}</strong>
+          </div>
+          <div>
+            <small>Snoozes today</small>
+            <strong>{stats.deferred}</strong>
+          </div>
+        </div>
+        <h2>Completed breaks</h2>
+        <div className="bars">
+          {week.map(({ label, stats: day }, i) => (
+            <div key={i}>
+              <b>{day?.completed ?? "–"}</b>
+              <span style={{ height: Math.max(3, (140 * (day?.completed ?? 0)) / max) }} />
+              <small>{label}</small>
+            </div>
+          ))}
+        </div>
+        <p>Only finished timers count. A dash means no record for that day.</p>
+      </section>
+      <h2>Daily target</h2>
+      <section className="card">
+        <Row title="Breaks per day" detail="A personal reference. This won’t change your schedule.">
+          <Stepper
+            label="Daily goal"
+            value={settings.dailyGoal}
+            suffix=""
+            min={1}
+            max={24}
+            onSave={(dailyGoal) => void update({ dailyGoal })}
+          />
+        </Row>
+      </section>
+    </>
+  );
 }

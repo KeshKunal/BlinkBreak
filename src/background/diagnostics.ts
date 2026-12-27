@@ -43,7 +43,6 @@ export interface DiagnosticEvent {
   timestamp: number;
   kind: DiagnosticKind;
   tabId?: number;
-  url?: string;
   reason?: string;
 }
 
@@ -111,9 +110,8 @@ export class DiagnosticsCollector {
   }
 
   summarize(): DiagnosticSummary {
-    const activeRecord = this.activeTabId !== undefined
-      ? this.tabRecords.get(this.activeTabId)
-      : undefined;
+    const activeRecord =
+      this.activeTabId !== undefined ? this.tabRecords.get(this.activeTabId) : undefined;
 
     const injectable = activeRecord?.access === "injectable";
 
@@ -121,11 +119,12 @@ export class DiagnosticsCollector {
       isCurrentPageInjectable: injectable,
       isContentScriptConnected: activeRecord?.connected === true,
       lastHeartbeatAt: activeRecord?.lastHeartbeatAt ?? null,
-      unavailabilityReason: !injectable && activeRecord
-        ? `Page access: ${activeRecord.access}`
-        : !activeRecord
-          ? "No active tab record"
-          : null,
+      unavailabilityReason:
+        !injectable && activeRecord
+          ? `Page access: ${activeRecord.access}`
+          : !activeRecord
+            ? "No active tab record"
+            : null,
       presenceVerdict: this.lastPresenceVerdict,
       contextVerdict: this.lastContextVerdict,
       isBackgroundHealthy: this.healthy,

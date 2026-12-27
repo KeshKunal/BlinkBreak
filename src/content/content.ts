@@ -1,3 +1,4 @@
+import { isQuietSite } from "../shared/routine";
 import { ActivityTracker } from "./activity-tracker";
 import { BreakSurface } from "./break-surface";
 import {
@@ -33,9 +34,10 @@ document.getElementById("blinkbreak-break-surface")?.remove();
    * Sent with CONTENT_HELLO so the background can correlate heartbeats and
    * detect stale re-connections across navigations.
    */
-  const instanceId = typeof crypto !== "undefined" && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const instanceId =
+    typeof crypto !== "undefined" && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
   const setTracking = (enabled: boolean): void => {
     if (enabled === tracking) return;
@@ -58,7 +60,7 @@ document.getElementById("blinkbreak-break-surface")?.remove();
     if (!response.ok) return;
     setTracking(Boolean(response.trackingEnabled));
     setReporting(Boolean(response.reportingEnabled));
-    // The background will push SHOW_ACTIVE_BREAK / HIDE_BREAK_UI via showOnTab,
+    // The background sends the appropriate surface command separately,
     // so no explicit break-surface action is needed here.
   };
 
@@ -71,8 +73,21 @@ document.getElementById("blinkbreak-break-surface")?.remove();
       sendResponse({ ready: true });
     } else if (message?.type === "GET_ACTIVITY_SNAPSHOT") {
       sendResponse(tracker.snapshot());
-    } else if (message?.type === "SHOW_ACTIVE_BREAK" && message.state) {
-      breakSurface.showActive(message.state, message.playSound === true);
+    } else if (
+      (message?.type === "SHOW_ACTIVE_BREAK" || message?.type === "SHOW_REMINDER") &&
+      message.state
+    ) {
+      const snapshot = tracker.snapshot();
+      const allowed =
+        snapshot.pageVisible &&
+        !snapshot.isHighPrioritySite &&
+        !snapshot.mediaPlaying &&
+        !snapshot.fullscreen &&
+        !isQuietSite(location.href, message.state.settings);
+      if (!allowed) breakSurface.hide();
+      else if (message.type === "SHOW_ACTIVE_BREAK") breakSurface.showActive(message.state);
+      else breakSurface.showReminder(message.state);
+      sendResponse(allowed);
     } else if (message?.type === "HIDE_BREAK_UI") {
       breakSurface.hide();
     } else if (message?.type === "SET_ACTIVITY_TRACKING" && typeof message.enabled === "boolean") {
@@ -83,10 +98,21 @@ document.getElementById("blinkbreak-break-surface")?.remove();
     return undefined;
   };
 
+  const onContextChange = () => {
+    if (!breakSurface.visible) return;
+    if (document.hidden || document.fullscreenElement || tracker.snapshot().mediaPlaying)
+      breakSurface.hide();
+  };
+  document.addEventListener("visibilitychange", onContextChange);
+  document.addEventListener("fullscreenchange", onContextChange);
+  document.addEventListener("playing", onContextChange, true);
   const registration: ContentRegistration = {
     dispose: () => {
       if (disposed) return;
       disposed = true;
+      document.removeEventListener("visibilitychange", onContextChange);
+      document.removeEventListener("fullscreenchange", onContextChange);
+      document.removeEventListener("playing", onContextChange, true);
       tracker.stop();
       breakSurface.hide();
       try {

@@ -26,8 +26,8 @@ const RESTRICTED_SCHEMES = [
   "about:",
   "data:",
   "javascript:",
-  "blob:",     // blob: pages are sandboxed; injection unreliable
-  "file://",   // file: requires explicit allowFileAccess permission
+  "blob:", // blob: pages are sandboxed; injection unreliable
+  "file://", // file: requires explicit allowFileAccess permission
   "view-source:",
 ] as const;
 
@@ -42,6 +42,7 @@ const CHROME_PDF_VIEWER_PREFIX = "chrome-extension://mhjfbmdgcfjbbpaeojofohoefgi
  */
 const WEB_STORE_HOSTS = [
   "chrome.google.com",
+  "chromewebstore.google.com",
   "microsoftedge.microsoft.com",
 ] as const;
 
