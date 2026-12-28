@@ -16,7 +16,7 @@ export function App() {
         breakIntervalMinutes: minutes,
         breakDurationSeconds: 20,
         smartInterruptionEnabled: onPage,
-        promptFirst: true,
+        promptFirst: false,
         onboardingComplete: true,
       }))
     )
@@ -41,7 +41,7 @@ export function App() {
             <h1>You’re all set.</h1>
             <p>
               {access
-                ? "A small reminder will appear on regular pages when it’s a good time. You choose when to start."
+                ? "Breaks start automatically on supported pages. You can snooze, end early or switch to “Ask first” in Settings."
                 : "Watch for the Rest badge on the BlinkBreak icon. Open it to take your break."}
             </p>
             <p className="privacy">
@@ -74,11 +74,11 @@ export function App() {
               ))}
             </div>
             <h2>
-              <Sparkles /> Wait for a quiet moment
+              <Sparkles /> Automatic breaks
             </h2>
             <p className="info">
-              With site access, BlinkBreak can show a corner reminder after you stop typing or
-              scrolling. It waits through known meeting sites and video playback.
+              With site access, breaks wait for a lull in typing and skip known meetings. On YouTube
+              and supported streaming sites, your video pauses and resumes with your break.
             </p>
             <p className="privacy">
               <ShieldCheck />

@@ -15,6 +15,7 @@
 import { MINUTE_MS, createDefaultTimer, localDateKey } from "../shared/defaults";
 import {
   ABSENCE_THRESHOLD_MS,
+  ACTIVITY_WAIT_MS,
   LONG_ABSENCE_THRESHOLD_MS,
   RETURN_GRACE_MIN_MS,
   RETURN_GRACE_MAX_MS,
@@ -25,7 +26,7 @@ import type { ExposureUpdate } from "./exposure-tracker";
 
 export type TimerEvent =
   | { type: "DUE" }
-  | { type: "WAIT_FOR_PAUSE"; delayMs: number }
+  | { type: "WAIT_FOR_PAUSE"; delayMs: number; reason: string; activityOnly: boolean }
   | { type: "START_BREAK" }
   | { type: "DEFER"; minutes: number }
   | { type: "PAUSE"; minutes?: number }
@@ -51,15 +52,22 @@ export function transitionTimer(
         lastTransitionAt: now,
       };
 
-    case "WAIT_FOR_PAUSE":
+    case "WAIT_FOR_PAUSE": {
       if (!["break_due", "evaluating", "waiting_for_pause"].includes(state.status)) return state;
+      // Only ordinary input consumes the grace period. A call or protected
+      // task leaves the break due without spending the user's next grace period.
+      const started = event.activityOnly ? (state.maxDeferralStartedAt ?? now) : null;
+      const deadline =
+        started === null ? Infinity : started + ACTIVITY_WAIT_MS[settings.sensitivity];
       return {
         ...state,
         status: "waiting_for_pause",
-        nextEvaluationAt: now + Math.max(10_000, event.delayMs), // Cooldowns
+        holdReason: event.reason,
+        nextEvaluationAt: Math.min(deadline, now + Math.max(30_000, event.delayMs)),
         lastTransitionAt: now,
-        maxDeferralStartedAt: state.maxDeferralStartedAt ?? now,
+        maxDeferralStartedAt: started,
       };
+    }
 
     case "START_BREAK":
       if (state.status === "paused" || state.status === "break_active") return state;
@@ -93,8 +101,8 @@ export function transitionTimer(
         lastTransitionAt: now,
         maxDeferralStartedAt: null,
         returnGraceExpirationAt: null,
-        presenceState:"unknown",
-        lastPresenceConfirmedAt:now,
+        presenceState: "unknown",
+        lastPresenceConfirmedAt: now,
         // Reset exposure so the deferred interval counts fresh time.
         exposureAccumulatedMs: 0,
         exposureGoalMs: goalMs,
@@ -105,11 +113,16 @@ export function transitionTimer(
     case "PAUSE": {
       if (state.status === "paused") return state;
       const remaining = ["counting", "deferred"].includes(state.status)
-        ? Math.max(0, state.nextBreakDueAt - (state.presenceState==="absent" ? state.exposureLastSampledAt : now))
+        ? Math.max(
+            0,
+            state.nextBreakDueAt -
+              (state.presenceState === "absent" ? state.exposureLastSampledAt : now),
+          )
         : 0;
       return {
         ...state,
         status: "paused",
+        maxDeferralStartedAt: null,
         holdReason: null,
         activeDuration: null,
         resumeAt: event.minutes ? now + event.minutes * MINUTE_MS : null,

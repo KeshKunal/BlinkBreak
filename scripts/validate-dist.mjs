@@ -37,7 +37,7 @@ if (unexpectedRequiredPermission) {
   throw new Error(`Unexpected required permission: ${unexpectedRequiredPermission}`);
 }
 const unexpectedOptionalPermission = (manifest.optional_permissions ?? []).find(
-  (permission) => permission !== "scripting",
+  (permission) => !["scripting", "idle"].includes(permission),
 );
 if (unexpectedOptionalPermission) {
   throw new Error(`Unexpected optional permission: ${unexpectedOptionalPermission}`);
@@ -69,6 +69,7 @@ const required = [
   manifest.options_page,
   "onboarding.html",
   "content.js",
+  "still.opus",
   ...Object.values(manifest.icons ?? {}),
 ];
 
@@ -92,9 +93,10 @@ const files = await collectFiles(root);
 const sourceMaps = files.filter((path) => path.endsWith(".map"));
 if (sourceMaps.length > 0) throw new Error("Source maps must not be packaged in production");
 
-const totalBytes = (
-  await Promise.all(files.map(async (path) => (await stat(path)).size))
-).reduce((total, size) => total + size, 0);
+const totalBytes = (await Promise.all(files.map(async (path) => (await stat(path)).size))).reduce(
+  (total, size) => total + size,
+  0,
+);
 if (totalBytes > MAX_TOTAL_BYTES) {
   throw new Error(`Extension package budget exceeded (${totalBytes} B)`);
 }

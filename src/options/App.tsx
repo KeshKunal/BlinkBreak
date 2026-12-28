@@ -1,11 +1,14 @@
+import { BreakSurface } from "../content/break-surface";
 import { useState, useEffect, useRef, type ReactNode } from "react";
 import {
   CalendarClock,
+  Laptop,
   Bell,
   Palette,
   ChartNoAxesColumn,
   LockKeyhole,
   Play,
+  Video,
   Check,
   X,
   Sun,
@@ -161,6 +164,9 @@ export function App() {
                 />
               </Row>
             </section>
+            <section className="card">
+              <DeviceTime />
+            </section>
             <h2>Working hours</h2>
             <section className="card">
               <Row
@@ -244,6 +250,13 @@ export function App() {
                   select={(i) => void update({ promptFirst: i === 0 })}
                 />
               </Row>
+              <Row
+                icon={Video}
+                title="Pause videos for breaks"
+                detail="Pause and resume on YouTube, Netflix, Prime Video, JioHotstar and other supported players, even in full screen. Turn off to wait until playback stops."
+              >
+                {toggle("pauseVideo", "Pause videos for breaks", !access)}
+              </Row>
               <Row icon={AlarmClock} title="Snooze for" detail="Escape also snoozes an open break.">
                 <Stepper
                   value={s.defaultDeferralMinutes}
@@ -262,10 +275,13 @@ export function App() {
                 {toggle("smartInterruptionEnabled", "Smart timing", !access)}
               </Row>
               {access && s.smartInterruptionEnabled && (
-                <Row title="Sensitivity" detail="Higher sensitivity waits through more activity.">
+                <Row
+                  title="Maximum wait"
+                  detail="After this much typing or scrolling, the break appears anyway. Calls and protected tasks stay quiet."
+                >
                   <Choices
-                    label="Sensitivity"
-                    options={["Low", "Balanced", "High"]}
+                    label="Maximum wait"
+                    options={["30 sec", "60 sec", "90 sec"]}
                     index={["low", "balanced", "high"].indexOf(s.sensitivity)}
                     select={(i) =>
                       void update({ sensitivity: (["low", "balanced", "high"] as const)[i] })
@@ -277,8 +293,8 @@ export function App() {
             <h2>Quiet sites</h2>
             <section className="card sites">
               <p>
-                We hold page reminders on known meeting sites, during detected video playback and in
-                full screen. Add other sites here, including their subdomains.
+                Breaks wait during known calls, presentations, live streams, checkout and exams. Add
+                a site to keep it and its subdomains quiet, even during video playback.
               </p>
               <QuietSites sites={s.quietSites} save={(quietSites) => update({ quietSites })} />
             </section>
@@ -328,6 +344,13 @@ export function App() {
               </Row>
               <Row
                 icon={AudioLines}
+                title="Break music"
+                detail="A soft instrumental loop during breaks. Preview it above or start it from the break screen."
+              >
+                {toggle("musicEnabled", "Break music")}
+              </Row>
+              <Row
+                icon={AudioLines}
                 title="End chime"
                 detail="A soft cue when you can look back. Some sites block audio."
               >
@@ -343,30 +366,78 @@ export function App() {
         )}
         {section === "activity" && <Activity state={state} update={update} />}
       </main>
-      {preview && <Preview settings={s} close={() => setPreview(false)} />}
+      {preview && <Preview state={state} close={() => setPreview(false)} />}
     </div>
   );
 }
 
-function Preview({ settings, close }: { settings: UserSettings; close: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+// The Chrome permission itself is the preference, including after external
+// revocation. This control is only mounted on the schedule page.
+function DeviceTime() {
+  const [enabled, setEnabled] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
   useEffect(() => {
-    dialog.current?.showModal();
+    const refresh = () =>
+      void chrome.permissions.contains({ permissions: ["idle"] }).then(setEnabled);
+    refresh();
+    chrome.permissions.onAdded.addListener(refresh);
+    chrome.permissions.onRemoved.addListener(refresh);
+    return () => {
+      chrome.permissions.onAdded.removeListener(refresh);
+      chrome.permissions.onRemoved.removeListener(refresh);
+    };
   }, []);
+  const change = async (next: boolean) => {
+    setPending(true);
+    setError("");
+    try {
+      const changed = next
+        ? await chrome.permissions.request({ permissions: ["idle"] })
+        : await chrome.permissions.remove({ permissions: ["idle"] });
+      if (changed) setEnabled(next);
+      else setError("Permission unchanged.");
+    } catch {
+      setError("Check Chrome’s extension permissions.");
+    } finally {
+      setPending(false);
+    }
+  };
   return (
-    <dialog className="preview" ref={dialog} onClose={close}>
-      <div className="lake" />
-      <div>
-        <small>Break preview</small>
-        <h2>Look into the distance.</h2>
-        <p>Find something far away and let your shoulders drop.</p>
-        <strong>{duration(settings.breakDurationSeconds)}</strong>
-        <button className="primary" onClick={close}>
-          Close preview
-        </button>
-      </div>
-    </dialog>
+    <Row
+      icon={Laptop}
+      title="Count time in other apps"
+      detail={
+        error ||
+        "While Chrome is open, count active computer use. Breaks wait for your return. BlinkBreak can’t see which app you use."
+      }
+    >
+      <Toggle
+        label="Count time in other apps"
+        checked={enabled}
+        disabled={pending}
+        onChange={(value) => void change(value)}
+      />
+    </Row>
   );
+}
+
+function Preview({ state, close }: { state: AppSnapshot; close: () => void }) {
+  const initial = useRef({ state, close });
+  useEffect(() => {
+    const { state, close } = initial.current;
+    const surface = new BreakSurface(close);
+    surface.showActive({
+      ...state,
+      timer: {
+        ...state.timer,
+        activeBreakStartedAt: Date.now(),
+        activeDuration: state.settings.breakDurationSeconds,
+      },
+    });
+    return () => surface.hide();
+  }, []);
+  return null;
 }
 
 function Row({

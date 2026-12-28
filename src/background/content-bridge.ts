@@ -77,7 +77,46 @@ export class ContentBridge {
     return this.hasSiteAccess;
   }
 
-  async getSnapshot(tab?: chrome.tabs.Tab): Promise<SnapshotResult> {
+  // Only probe call providers, and only when about to interrupt another tab.
+  async backgroundCall(activeId?: number) {
+    if (!this.enabled) return false;
+    const tabs = await chrome.tabs.query({
+      url: [
+        "meet.google.com",
+        "*.zoom.us",
+        "*.zoom.com",
+        "teams.microsoft.com",
+        "teams.live.com",
+        "teams.cloud.microsoft",
+        "*.webex.com",
+        "meet.jit.si",
+        "*.whereby.com",
+        "*.slack.com",
+        "*.discord.com",
+      ].map((host) => "https://" + host + "/*"),
+    });
+    const others = tabs.filter(
+      (tab) => tab.id !== activeId && tab.id !== undefined && !tab.discarded,
+    );
+    if (!others.length) return false;
+    if (others.some((tab) => tab.audible)) return true;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        Promise.all(others.map((tab) => this.send(tab.id!, { type: "CHECK_CALL" }))).then(
+          (results) => results.some(Boolean),
+        ),
+        // Defer this interruption if a meeting tab is unresponsive.
+        new Promise<boolean>((resolve) => {
+          timeout = setTimeout(() => resolve(true), 800);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  async getSnapshot(tab?: chrome.tabs.Tab, retry = true): Promise<SnapshotResult> {
     const access = classifyUrl(tab?.url);
     if (!this.hasSiteAccess || tab?.id === undefined || !isInjectable(tab.url)) {
       return { snapshot: null, access };
@@ -98,6 +137,10 @@ export class ContentBridge {
       if (timeoutId !== undefined) clearTimeout(timeoutId);
     }
 
+    if (retry) {
+      await this.ensureOnTab(tab.id, tab.url);
+      return this.getSnapshot(tab, false);
+    }
     return { snapshot: null, access };
   }
 

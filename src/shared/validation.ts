@@ -75,7 +75,9 @@ export function sanitizeSettings(value: unknown): UserSettings {
       typeof source.smartInterruptionEnabled === "boolean"
         ? source.smartInterruptionEnabled
         : DEFAULT_SETTINGS.smartInterruptionEnabled,
-    promptFirst: source.promptFirst !== false,
+    promptFirst: source.promptFirst === true,
+    musicEnabled: source.musicEnabled === true,
+    pauseVideo: source.pauseVideo !== false,
     workHours: source.workHours === true,
     weekdaysOnly: source.weekdaysOnly === true,
     workStart: validTime(source.workStart, DEFAULT_SETTINGS.workStart),

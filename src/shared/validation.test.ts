@@ -9,6 +9,17 @@ describe("settings validation", () => {
     );
   });
 
+  it("starts automatically, keeps music optional and respects saved delivery preferences", () => {
+    expect(sanitizeSettings({})).toMatchObject({
+      promptFirst: false,
+      pauseVideo: true,
+      musicEnabled: false,
+    });
+    expect(
+      sanitizeSettings({ promptFirst: true, pauseVideo: false, musicEnabled: true }),
+    ).toMatchObject({ promptFirst: true, pauseVideo: false, musicEnabled: true });
+  });
+
   it("clamps custom values to safe product limits", () => {
     const settings = sanitizeSettings({
       ...DEFAULT_SETTINGS,
@@ -22,7 +33,11 @@ describe("settings validation", () => {
   });
 
   it("recovers a malformed timer instead of crashing the UI", () => {
-    const timer = sanitizeTimer({ status: "broken", nextBreakDueAt: "later" }, DEFAULT_SETTINGS, 10);
+    const timer = sanitizeTimer(
+      { status: "broken", nextBreakDueAt: "later" },
+      DEFAULT_SETTINGS,
+      10,
+    );
     expect(timer.status).toBe("counting");
     expect(timer.nextBreakDueAt).toBeGreaterThan(10);
   });

@@ -18,6 +18,8 @@ export interface UserSettings {
   sensitivity: Sensitivity;
   defaultDeferralMinutes: number;
   soundEnabled: boolean;
+  musicEnabled: boolean;
+  pauseVideo: boolean;
   animationPreference: AnimationPreference;
   theme: ThemePreference;
   dailyGoal: number;
@@ -89,6 +91,8 @@ export interface ActivitySnapshot {
   windowFocused: boolean;
   fullscreen: boolean;
   mediaPlaying: boolean;
+  canPauseVideo?: boolean;
+  sensitive?: boolean;
   isHighPrioritySite?: boolean;
   workType?: "meeting" | "coding_flow" | "reading_browsing" | "idle";
 }

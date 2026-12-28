@@ -36,6 +36,13 @@ describe("presence-detector", () => {
       expect(verdict).toBe("long_absence");
     });
 
+    it("counts passive viewing only in a visible focused player", () => {
+      const snapshot = makeSnapshot(now - 3600000, { canPauseVideo: true, mediaPlaying: true });
+      expect(detectPresence(now, now - 60000, now - 60000, snapshot)).toBe("present");
+      snapshot.windowFocused = false;
+      expect(detectPresence(now, now - 60000, now - 60000, snapshot)).toBe("absent");
+    });
+
     it("returns present when snapshot shows recent interaction", () => {
       const snapshot = makeSnapshot(now - 5_000); // 5s ago
       const verdict = detectPresence(now, now - 2 * 60_000, now - 60_000, snapshot);

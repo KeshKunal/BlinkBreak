@@ -4,7 +4,7 @@ import { DEFAULT_SETTINGS, MINUTE_MS } from "../shared/defaults";
 import type { BackgroundResponse, ExtensionRequest } from "../shared/messages";
 import type { UserSettings } from "../shared/types";
 
-function runtime(options: Partial<UserSettings> = {}, access = false) {
+function runtime(options: Partial<UserSettings> = {}, access = false, deviceTime = false) {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(2026, 2, 2, 9));
   const data: Record<string, unknown> = { settings: { ...DEFAULT_SETTINGS, ...options } };
@@ -17,7 +17,14 @@ function runtime(options: Partial<UserSettings> = {}, access = false) {
   ) => void;
   const unused = { addListener: vi.fn() };
   const tab = { id: 7, url: "https://example.org", active: true };
-  const page = { plays: false, accept: true, focused: true, typing: false };
+  const page = {
+    plays: false,
+    accept: true,
+    focused: true,
+    typing: false,
+    device: "active",
+    minimized: false,
+  };
   const send = vi.fn(async (_id: number, m: { type: string }) => {
     if (m.type === "PING_CONTENT") return { ready: true };
     if (m.type === "GET_ACTIVITY_SNAPSHOT")
@@ -55,7 +62,13 @@ function runtime(options: Partial<UserSettings> = {}, access = false) {
       },
     },
     scripting: { getRegisteredContentScripts: async () => (access ? [{}] : []) },
-    permissions: { contains: async () => access, onAdded: unused, onRemoved: unused },
+    permissions: {
+      contains: async (p: chrome.permissions.Permissions) =>
+        p.permissions?.includes("idle") ? deviceTime : access,
+      onAdded: unused,
+      onRemoved: unused,
+    },
+    idle: { queryState: vi.fn(async () => page.device) },
     alarms: {
       onAlarm: {
         addListener: (fn: typeof fire) => {
@@ -79,7 +92,11 @@ function runtime(options: Partial<UserSettings> = {}, access = false) {
     },
     windows: {
       onFocusChanged: unused,
-      getLastFocused: async () => ({ id: 1, focused: page.focused }),
+      getLastFocused: async () => ({
+        id: 1,
+        focused: page.focused,
+        state: page.minimized ? "minimized" : "normal",
+      }),
     },
     action: { setTitle: vi.fn(), setBadgeText: vi.fn(), setBadgeBackgroundColor: vi.fn() },
   });
@@ -118,6 +135,15 @@ describe("scheduler and extension event integration", () => {
       else expect(timer.holdReason).toBe("Toolbar reminder");
     }
     expect(Date.now()).toBe(initial.timer.nextBreakDueAt);
+  });
+
+  it("avoids badge rewrites and reporting messages on ordinary samples", async () => {
+    const { request, step, send } = runtime({}, true);
+    await request();
+    await step();
+    await step();
+    expect(chrome.action.setBadgeText).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.filter(([, m]) => m.type === "SET_PAUSE_REPORTING")).toHaveLength(0);
   });
 
   it("snoozes for the selected duration and cannot earn a completion by ending early", async () => {
@@ -161,7 +187,7 @@ describe("scheduler and extension event integration", () => {
 
   it("holds through protected sites, playback and typing before offering a non-modal prompt", async () => {
     const { request, step, page, tab } = runtime(
-      { smartInterruptionEnabled: true, breakIntervalMinutes: 5 },
+      { promptFirst: true, smartInterruptionEnabled: true, breakIntervalMinutes: 5 },
       true,
     );
     await request();
@@ -180,8 +206,77 @@ describe("scheduler and extension event integration", () => {
     expect((await request({ type: "START_BREAK" })).timer.status).toBe("break_active");
   });
 
+  it.each([
+    ["low", 30],
+    ["balanced", 60],
+    ["high", 90],
+  ] as const)(
+    "limits %s timing to %i seconds of continuous typing across worker restarts",
+    async (sensitivity, seconds) => {
+      const { request, step, page, deadline, tab } = runtime(
+        { breakIntervalMinutes: 5, smartInterruptionEnabled: true, sensitivity },
+        true,
+      );
+      page.typing = true;
+      tab.url = "https://app.slack.com/client/abc/xyz";
+      await request();
+      for (let i = 0; i < 5; i++) await step(true);
+      const started = Date.now();
+      const limit = started + seconds * 1000;
+      for (let i = 0; i < 5; i++) {
+        const { timer } = await request();
+        if (timer.status === "break_active") break;
+        expect(timer.maxDeferralStartedAt).toBe(started);
+        expect(deadline()).toBeLessThanOrEqual(limit);
+        await step(true);
+      }
+      expect((await request()).timer.status).toBe("break_active");
+      expect(Date.now()).toBe(limit);
+    },
+  );
+
+  it("never spends the typing grace period inside a call, quiet site or checkout", async () => {
+    const { request, step, page, tab } = runtime(
+      { breakIntervalMinutes: 5, smartInterruptionEnabled: true, quietSites: ["quiet.test"] },
+      true,
+    );
+    page.typing = true;
+    await request();
+    for (let i = 0; i < 5; i++) await step();
+    for (const host of ["meet.google.com/meeting", "quiet.test", "store.test/checkout"]) {
+      tab.url = "https://" + host;
+      for (let i = 0; i < 3; i++) {
+        const { timer } = await step(true);
+        expect(timer.status).toBe("waiting_for_pause");
+        expect(timer.maxDeferralStartedAt).toBeNull();
+      }
+    }
+    tab.url = "https://example.org/";
+    expect((await step()).timer.maxDeferralStartedAt).toBe(Date.now());
+    page.typing = false;
+    expect((await step()).timer.status).toBe("break_active");
+  });
+
+  it("keeps Ask first optional even after continuous scrolling or typing", async () => {
+    const { request, step, page } = runtime(
+      {
+        promptFirst: true,
+        breakIntervalMinutes: 5,
+        smartInterruptionEnabled: true,
+        sensitivity: "low",
+      },
+      true,
+    );
+    page.typing = true;
+    await request();
+    for (let i = 0; i < 5; i++) await step();
+    expect((await step()).timer.status).toBe("break_due");
+    expect((await step()).timer.status).toBe("break_due");
+    expect((await request()).stats.completed).toBe(0);
+  });
+
   it("requires actual delivery before auto-starting", async () => {
-    const { page, step, request } = runtime({ promptFirst: false, breakIntervalMinutes: 5 }, true);
+    const { page, step, request } = runtime({ breakIntervalMinutes: 5 }, true);
     page.accept = false;
     await request();
     for (let i = 0; i < 4; i++) await step();
@@ -200,6 +295,44 @@ describe("scheduler and extension event integration", () => {
     expect(timer.exposureAccumulatedMs).toBe(0);
     expect(timer.holdReason).toBeNull();
   });
+  it("counts other active apps only with permission and never shows an unseen break", async () => {
+    const { request, step, page, send, tab } = runtime({ breakIntervalMinutes: 5 }, true, true);
+    await request();
+    page.focused = false;
+    for (let i = 0; i < 5; i++) await step(true);
+    const waiting = await request();
+    expect(waiting.timer.holdReason).toBe("Waiting for Chrome");
+    expect(waiting.stats.completed).toBe(0);
+    expect(chrome.idle.queryState).toHaveBeenCalledTimes(5);
+    expect(send.mock.calls.some(([, m]) => m.type === "SHOW_ACTIVE_BREAK")).toBe(false);
+    page.focused = true;
+    tab.url = "https://meet.google.com/room";
+    expect((await step()).timer.holdReason).toBe("Meeting or presentation");
+    tab.url = "https://example.org";
+    expect((await step()).timer.status).toBe("break_active");
+  });
+
+  it("holds a due break when Chrome reports a minimized window as focused", async () => {
+    const { request, step, page } = runtime({ breakIntervalMinutes: 5 }, true, true);
+    await request();
+    page.minimized = true;
+    for (let i = 0; i < 5; i++) await step();
+    expect((await request()).timer.holdReason).toBe("Waiting for Chrome");
+    page.minimized = false;
+    expect((await step()).timer.status).toBe("break_active");
+  });
+
+  it("does not credit idle time away or a locked screen", async () => {
+    const { request, step, page } = runtime({}, true, true);
+    await request();
+    page.focused = false;
+    page.device = "idle";
+    expect((await step()).timer.exposureAccumulatedMs).toBe(0);
+    page.focused = true;
+    page.device = "locked";
+    expect((await step()).timer.exposureAccumulatedMs).toBe(0);
+  });
+
   it("does not rack up time while the browser is in the background", async () => {
     const { page, step, request } = runtime();
     await request();
@@ -208,5 +341,6 @@ describe("scheduler and extension event integration", () => {
     for (let i = 0; i < 10; i++) await step();
     page.focused = true;
     expect((await step()).timer.exposureAccumulatedMs).toBeLessThanOrEqual(MINUTE_MS);
+    expect(chrome.idle.queryState).not.toHaveBeenCalled();
   });
 });

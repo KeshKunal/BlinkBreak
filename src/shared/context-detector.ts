@@ -33,6 +33,7 @@ export function detectContext(
   activeTabUrl: string | undefined,
   timerStatus: TimerStatus,
   pageAccess: PageAccessibility,
+  pauseVideo = true,
 ): ContextVerdict {
   // Explicit user pause supersedes everything.
   if (timerStatus === "paused") return "blocked";
@@ -44,10 +45,13 @@ export function detectContext(
   if (
     isHighPriorityUrl(activeTabUrl) ||
     snapshot?.isHighPrioritySite === true ||
+    snapshot?.sensitive ||
     snapshot?.workType === "meeting"
   ) {
     return "busy";
   }
+
+  if (pauseVideo && snapshot?.canPauseVideo) return "clear";
 
   // Fullscreen content — treat as focused, not to be interrupted.
   if (snapshot?.fullscreen === true) return "focused";

@@ -1,6 +1,25 @@
+import { PAUSE_CONFIRMATION_MS } from "../shared/heuristics";
 import { hasExtensionContext, sendRequest } from "../shared/messages";
 import type { ActivitySnapshot } from "../shared/types";
+import { hasPlayingMedia, playbackTarget } from "./playback";
 import { isHighPriorityUrl } from "../shared/high-priority-sites";
+
+// Some meeting providers also host ordinary chats. Look for active call
+// controls or attached live streams without reading messages or media.
+export function hasActiveCall() {
+  return (
+    Array.from(document.querySelectorAll("video,audio")).some(
+      (el) =>
+        el instanceof HTMLMediaElement &&
+        typeof MediaStream !== "undefined" &&
+        el.srcObject instanceof MediaStream &&
+        el.srcObject.active,
+    ) ||
+    !!document.querySelector(
+      '[aria-label="Leave call" i],[aria-label="Hang up" i],[data-call-ended="false"],[aria-label="Disconnect" i],[aria-label="Leave huddle" i],[data-qa="huddle_leave_button"]',
+    )
+  );
+}
 
 type ActivityKind = "keyboard" | "pointer" | "scroll" | "click";
 
@@ -41,7 +60,6 @@ export class ActivityTracker {
   private lastClickAt = 0;
   private interactionTimes = new TimestampWindow();
   private keyboardTimes = new TimestampWindow();
-  private playingMedia = new Set<WeakRef<HTMLMediaElement>>();
   private lastPointerEventAt = Number.NEGATIVE_INFINITY;
   private lastScrollEventAt = Number.NEGATIVE_INFINITY;
   private reportingEnabled = false;
@@ -60,9 +78,6 @@ export class ActivityTracker {
     document.addEventListener("fullscreenchange", this.onContextChange, { passive: true });
     window.addEventListener("focus", this.onContextChange, { passive: true });
     window.addEventListener("blur", this.onContextChange, { passive: true });
-    document.addEventListener("playing", this.onMediaPlaying, true);
-    document.addEventListener("pause", this.onMediaStopped, true);
-    document.addEventListener("ended", this.onMediaStopped, true);
   }
 
   stop(): void {
@@ -75,15 +90,11 @@ export class ActivityTracker {
       document.removeEventListener("fullscreenchange", this.onContextChange);
       window.removeEventListener("focus", this.onContextChange);
       window.removeEventListener("blur", this.onContextChange);
-      document.removeEventListener("playing", this.onMediaPlaying, true);
-      document.removeEventListener("pause", this.onMediaStopped, true);
-      document.removeEventListener("ended", this.onMediaStopped, true);
       this.running = false;
     }
     this.setReportingEnabled(false);
     this.interactionTimes.clear();
     this.keyboardTimes.clear();
-    this.playingMedia.clear();
     this.lastInteractionAt = Date.now();
     this.lastKeyboardAt = 0;
     this.lastPointerAt = 0;
@@ -102,7 +113,7 @@ export class ActivityTracker {
 
   snapshot(now = Date.now()): ActivitySnapshot {
     const cutoff = now - 30_000;
-    const isProtected = isHighPriorityUrl(window.location.href);
+    const isProtected = isHighPriorityUrl(window.location.href) || hasActiveCall();
     const kbdCount = this.keyboardTimes.countSince(cutoff);
     const intCount = this.interactionTimes.countSince(cutoff);
     const workType: ActivitySnapshot["workType"] = isProtected
@@ -125,8 +136,12 @@ export class ActivityTracker {
       keyboardEventsIn30Seconds: kbdCount,
       pageVisible: document.visibilityState === "visible",
       windowFocused: document.hasFocus(),
-      fullscreen: document.fullscreenElement !== null,
-      mediaPlaying: this.hasPlayingMedia(),
+      fullscreen: !!document.fullscreenElement,
+      mediaPlaying: hasPlayingMedia(),
+      canPauseVideo: !isProtected && !!playbackTarget(),
+      sensitive: document.activeElement?.matches(
+        'input[type=password], input[autocomplete*="cc-"], input[autocomplete="one-time-code"]',
+      ),
       isHighPrioritySite: isProtected,
       workType,
     };
@@ -154,9 +169,18 @@ export class ActivityTracker {
   }
 
   private queueIdleSignal(): void {
-    this.clearIdleSignal();
+    // One outstanding timeout per waiting tab. Typing only moves the timestamp.
+    if (this.idleSignal !== undefined) return;
     const quietFor = Date.now() - this.lastInteractionAt;
-    this.idleSignal = window.setTimeout(() => this.emit(), Math.max(0, 15_500 - quietFor));
+    const delay = PAUSE_CONFIRMATION_MS + 500;
+    this.idleSignal = window.setTimeout(
+      () => {
+        this.idleSignal = undefined;
+        if (Date.now() - this.lastInteractionAt < delay) this.queueIdleSignal();
+        else this.emit();
+      },
+      Math.max(0, delay - quietFor),
+    );
   }
 
   private clearIdleSignal(): void {
@@ -164,8 +188,7 @@ export class ActivityTracker {
     this.idleSignal = undefined;
   }
 
-  private emit(now = Date.now()): void {
-    this.idleSignal = undefined;
+  private emit(): void {
     if (!this.reportingEnabled || document.visibilityState !== "visible" || !document.hasFocus()) {
       return;
     }
@@ -173,7 +196,7 @@ export class ActivityTracker {
       this.stop();
       return;
     }
-    void sendRequest({ type: "ACTIVITY_UPDATE", snapshot: this.snapshot(now) }).catch(() => {
+    void sendRequest({ type: "ACTIVITY_UPDATE" }).catch(() => {
       if (!hasExtensionContext()) this.stop();
     });
   }
@@ -200,55 +223,4 @@ export class ActivityTracker {
       this.clearIdleSignal();
     }
   };
-
-  private onMediaPlaying = (event: Event): void => {
-    if (event.target instanceof HTMLMediaElement && !(event.target instanceof HTMLAudioElement)) {
-      const alreadyTracked = this.prunePlayingMedia(event.target);
-      if (!alreadyTracked) this.playingMedia.add(new WeakRef(event.target));
-    }
-    if (this.reportingEnabled) this.emit();
-  };
-
-  private onMediaStopped = (event: Event): void => {
-    if (event.target instanceof HTMLMediaElement && !(event.target instanceof HTMLAudioElement)) {
-      this.removeMedia(event.target);
-    }
-    if (this.reportingEnabled) this.emit();
-  };
-
-  private hasPlayingMedia(): boolean {
-    this.prunePlayingMedia();
-    return (
-      this.playingMedia.size > 0 ||
-      Array.from(document.querySelectorAll("video")).some(
-        (video) => !video.paused && !video.ended && !(video.loop && video.muted),
-      )
-    );
-  }
-
-  private prunePlayingMedia(match?: HTMLMediaElement): boolean {
-    let matched = false;
-    for (const reference of this.playingMedia) {
-      const media = reference.deref();
-      if (
-        !media ||
-        media.paused ||
-        media.ended ||
-        (media.loop && media.muted) ||
-        !media.isConnected
-      ) {
-        this.playingMedia.delete(reference);
-      } else if (media === match) {
-        matched = true;
-      }
-    }
-    return matched;
-  }
-
-  private removeMedia(target: HTMLMediaElement): void {
-    for (const reference of this.playingMedia) {
-      const media = reference.deref();
-      if (!media || media === target) this.playingMedia.delete(reference);
-    }
-  }
 }

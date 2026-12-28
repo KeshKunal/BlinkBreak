@@ -12,6 +12,7 @@ import {
 } from "../shared/storage";
 import type { AppSnapshot, TimerState } from "../shared/types";
 import { sanitizeSettings } from "../shared/validation";
+import { isSensitiveRoute } from "../shared/high-priority-sites";
 import { classifyUrl } from "../shared/page-access";
 import { detectPresence } from "../shared/presence-detector";
 import { detectContext } from "../shared/context-detector";
@@ -31,7 +32,17 @@ function pageHoldReason(
   settings: AppSnapshot["settings"],
 ) {
   if (isQuietSite(url, settings)) return "Quiet site";
-  if (context === "busy") return "Meeting or presentation";
+  if (context === "busy") {
+    if (!url) return "Protected page";
+    const { hostname, pathname } = new URL(url);
+    if (hostname.endsWith("twitch.tv") || pathname.startsWith("/live/")) return "Live stream";
+    if (
+      isSensitiveRoute(pathname) ||
+      /(?:stripe|razorpay|mettl|exam|hackerrank|codility|proctoru)\./.test(hostname)
+    )
+      return "Protected page";
+    return "Meeting or presentation";
+  }
   if (context === "focused") return "Full screen";
   if (context === "media") return "Video playing";
   return null;
@@ -42,6 +53,9 @@ export class BlinkBreakController {
   private diagnostics = new DiagnosticsCollector();
   private operation = Promise.resolve();
   private initialized = false;
+  private actionLabel?: string;
+  private reportingTab?: number;
+  private deviceTime = false;
 
   register(): void {
     this.content.setDiagnostics(this.diagnostics);
@@ -79,13 +93,16 @@ export class BlinkBreakController {
 
     chrome.tabs.onActivated.addListener(() => void this.enqueue(() => this.syncActiveTab()));
     chrome.tabs.onUpdated.addListener((_id, change, tab) => {
-      if (tab.active && change.status === "complete") void this.enqueue(() => this.syncActiveTab());
+      if (tab.active && (change.status === "complete" || change.url))
+        void this.enqueue(() => this.syncActiveTab());
     });
     chrome.windows.onFocusChanged.addListener(() => void this.enqueue(() => this.syncActiveTab()));
     chrome.tabs.onRemoved.addListener((id) => this.content.forgetTab(id));
-    const accessChanged = () =>
+    const accessChanged = (change: chrome.permissions.Permissions) =>
       void this.enqueue(async () => {
-        await this.content.syncRegistration();
+        if (change.permissions?.includes("idle")) await this.syncDeviceTime();
+        if (change.origins?.length || change.permissions?.includes("scripting"))
+          await this.content.syncRegistration();
         await this.syncActiveTab();
       });
     chrome.permissions.onAdded.addListener(accessChanged);
@@ -104,9 +121,15 @@ export class BlinkBreakController {
     return next;
   }
 
+  private async syncDeviceTime() {
+    this.deviceTime = await chrome.permissions
+      .contains({ permissions: ["idle"] })
+      .catch(() => false);
+  }
+
   private async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.content.syncRegistration();
+    await Promise.all([this.content.syncRegistration(), this.syncDeviceTime()]);
     const now = Date.now();
     const startup = await loadAppSnapshotForStartup(now);
     const state = recoverAppSnapshot(startup.state, now);
@@ -119,7 +142,7 @@ export class BlinkBreakController {
 
   private async foreground() {
     const win = await chrome.windows.getLastFocused().catch(() => undefined);
-    if (!win?.focused || win.id === undefined) return;
+    if (!win?.focused || win.state === "minimized" || win.id === undefined) return;
     const [tab] = await chrome.tabs.query({ active: true, windowId: win.id }).catch(() => []);
     return tab;
   }
@@ -129,6 +152,15 @@ export class BlinkBreakController {
     sender: chrome.runtime.MessageSender,
   ): Promise<BackgroundResponse> {
     if (!this.initialized) await this.initialize();
+    if (message.type === "GET_MUSIC") {
+      const response = await fetch(chrome.runtime.getURL("still.opus"));
+      if (!response.ok) return { ok: false, error: "Music unavailable" };
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192)
+        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return { ok: true, music: btoa(binary) };
+    }
     if (message.type === "GET_DIAGNOSTICS")
       return { ok: true, diagnostics: this.diagnostics.summarize() };
     const state = await loadAppSnapshot();
@@ -141,10 +173,14 @@ export class BlinkBreakController {
           return { ok: true, state };
         const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
         const { snapshot, access } = await this.content.getSnapshot(tab);
-        const context = detectContext(snapshot, tab?.url, "counting", access);
+        const context = detectContext(snapshot, tab?.url, "counting", access, settings.pauseVideo);
         const reason =
-          pageHoldReason(context, tab?.url, settings) ??
-          (!snapshot ? "Toolbar only on this page" : null);
+          (snapshot?.sensitive ? "Protected field" : pageHoldReason(context, tab?.url, settings)) ??
+          (!snapshot
+            ? "Toolbar only on this page"
+            : snapshot.canPauseVideo
+              ? "Video pauses during breaks"
+              : null);
         return { ok: true, state, page: { host: normalizeDomain(tab?.url), reason } };
       }
       case "CONTENT_HELLO": {
@@ -157,15 +193,12 @@ export class BlinkBreakController {
           ok: true,
           trackingEnabled,
           reportingEnabled:
-            trackingEnabled &&
-            timer.status === "waiting_for_pause" &&
-            timer.holdReason === "Waiting for a pause" &&
-            sender.tab.active,
+            this.content.enabled && timer.status === "waiting_for_pause" && sender.tab.active,
         };
       }
       case "ACTIVITY_UPDATE": {
         if (
-          trackingEnabled &&
+          this.content.enabled &&
           timer.status === "waiting_for_pause" &&
           sender.tab?.id !== undefined &&
           (await this.foreground())?.id === sender.tab.id
@@ -203,7 +236,7 @@ export class BlinkBreakController {
         return { ok: true, state };
       }
       case "START_SESSION":
-        state.timer = transitionTimer(timer,{type:"SESSION_RESET"},settings,now);
+        state.timer = transitionTimer(timer, { type: "SESSION_RESET" }, settings, now);
         break;
       case "SKIP_BREAK":
         if (!["break_active", "break_due", "waiting_for_pause"].includes(timer.status))
@@ -298,21 +331,29 @@ export class BlinkBreakController {
       return this.syncRuntime(state);
     const now = Date.now();
     const tab = await this.foreground();
-    const { snapshot, access } = await this.content.getSnapshot(tab);
-    const context = detectContext(snapshot, tab?.url, timer.status, access);
-    const smart = this.content.enabled && settings.smartInterruptionEnabled;
     const outside = !onSchedule(settings, new Date(now));
+    // Reuse the existing sample. No extra alarm, native helper or window titles.
+    const [device, { snapshot, access }] = await Promise.all([
+      this.deviceTime && !outside ? chrome.idle?.queryState(60).catch(() => undefined) : undefined,
+      this.content.getSnapshot(outside ? undefined : tab),
+    ]);
+    const context = detectContext(snapshot, tab?.url, timer.status, access, settings.pauseVideo);
+    const smart = this.content.enabled && settings.smartInterruptionEnabled;
     const presence =
-      outside || !tab || snapshot?.pageVisible === false
+      outside || device === "locked" || snapshot?.pageVisible === false
         ? "absent"
-        : smart && snapshot
-          ? detectPresence(
-              now,
-              timer.exposureLastSampledAt,
-              timer.lastPresenceConfirmedAt,
-              snapshot,
-            )
-          : "present";
+        : device === "active"
+          ? "present"
+          : !tab
+            ? "absent"
+            : smart && snapshot
+              ? detectPresence(
+                  now,
+                  timer.exposureLastSampledAt,
+                  timer.lastPresenceConfirmedAt,
+                  snapshot,
+                )
+              : "present";
     this.diagnostics.noteContext(context);
     this.diagnostics.notePresence(presence);
     this.diagnostics.setActiveTab(tab?.id);
@@ -337,14 +378,29 @@ export class BlinkBreakController {
     } else if (timer.holdReason === "Outside work hours") {
       state.timer = transitionTimer(next, { type: "SESSION_RESET" }, settings, now);
     } else if (presence === "absent" || !isExposureDue(next)) {
+      next.maxDeferralStartedAt = null;
       next.status = next.breakDeferredUntil ? "deferred" : "counting";
       if (presence === "absent") next.holdReason = "Away from browser";
+    } else if (!tab) {
+      // A due break stays pending outside Chrome. Never credit an unseen
+      // break or interrupt an unknown desktop task.
+      state.timer = transitionTimer(
+        transitionTimer(next, { type: "DUE" }, settings, now),
+        {
+          type: "WAIT_FOR_PAUSE",
+          delayMs: MINUTE_MS,
+          reason: "Waiting for Chrome",
+          activityOnly: false,
+        },
+        settings,
+        now,
+      );
     } else {
       const decision = assessInterruption(
         {
           presence,
           context,
-          snapshot: smart ? snapshot : null,
+          snapshot: smart && !(settings.pauseVideo && snapshot?.canPauseVideo) ? snapshot : null,
           sensitivity: settings.sensitivity,
           maxDeferralStartedAt: timer.maxDeferralStartedAt,
           returnGraceExpirationAt: timer.returnGraceExpirationAt,
@@ -352,18 +408,39 @@ export class BlinkBreakController {
         now,
       );
       this.diagnostics.recordDecision(decision);
-      let blocked = pageHoldReason(context, tab?.url, settings);
-      if (!this.content.enabled || !snapshot) blocked = "Toolbar reminder";
+      let blocked = snapshot?.sensitive
+        ? "Protected field"
+        : pageHoldReason(context, tab?.url, settings);
+      let activityOnly = false;
+      if (!this.content.enabled || (!snapshot && access !== "injectable"))
+        blocked = "Toolbar reminder";
+      else if (!snapshot) blocked = "Page unavailable · retrying";
       else if (!blocked && !snapshot.windowFocused) blocked = "Waiting for page focus";
       else if (!blocked && decision.action !== "show_break") {
         // Using the page while a prompt is open must not dismiss it.
-        if (timer.status !== "break_due" || decision.action !== "wait_for_pause")
+        if (decision.action !== "wait_for_pause") blocked = "Returning to work";
+        else if (timer.status !== "break_due") {
           blocked = "Waiting for a pause";
+          activityOnly = true;
+        }
+      }
+      if (
+        this.content.enabled &&
+        (!blocked || activityOnly) &&
+        (await this.content.backgroundCall(tab?.id))
+      ) {
+        blocked = "Call in another tab";
+        activityOnly = false;
       }
       let delivered = false;
       if (!blocked && (await this.foreground())?.id === tab?.id) {
         state.timer = settings.promptFirst
-          ? { ...next, status: "break_due", nextEvaluationAt: now + MINUTE_MS }
+          ? {
+              ...next,
+              status: "break_due",
+              maxDeferralStartedAt: null,
+              nextEvaluationAt: now + MINUTE_MS,
+            }
           : transitionTimer(next, { type: "START_BREAK" }, settings, now);
         delivered = await this.content.show(state, tab);
       }
@@ -371,11 +448,15 @@ export class BlinkBreakController {
         const evaluating = transitionTimer(next, { type: "DUE" }, settings, now);
         state.timer = transitionTimer(
           evaluating,
-          { type: "WAIT_FOR_PAUSE", delayMs: Math.max(30000, decision.nextEvaluationMs) },
+          {
+            type: "WAIT_FOR_PAUSE",
+            delayMs: decision.nextEvaluationMs,
+            reason: blocked ?? "Page unavailable · retrying",
+            activityOnly,
+          },
           settings,
           now,
         );
-        state.timer.holdReason = blocked ?? "Toolbar reminder";
       }
     }
     await saveTimer(state.timer);
@@ -388,7 +469,8 @@ export class BlinkBreakController {
     if (tab?.id !== undefined) await this.content.ensureOnTab(tab.id, tab.url);
     const state = await loadAppSnapshot();
     if (state.timer.status === "break_active") {
-      await this.content.show(state, tab);
+      if (await this.content.backgroundCall(tab?.id)) await this.content.hideSurface();
+      else await this.content.show(state, tab);
     } else if (
       ["break_due", "waiting_for_pause"].includes(state.timer.status) ||
       (state.timer.holdReason === "Away from browser" && tab)
@@ -434,41 +516,46 @@ export class BlinkBreakController {
     if (
       !existing ||
       (Math.abs(existing.scheduledTime - when) > 1000 &&
-        !(
-          existing.scheduledTime >= now &&
-          existing.scheduledTime <= now + 30000 &&
-          when <= now + 30000
-        ))
+        !(existing.scheduledTime >= now && existing.scheduledTime <= when && when <= now + 30000))
     ) {
       await chrome.alarms.create(SCHEDULER_ALARM, { when: Math.max(now + 500, when) });
     }
   }
 
   private async syncRuntime(state: AppSnapshot) {
-    const { timer, settings } = state;
+    const { timer } = state;
     this.diagnostics.noteTimer(timer);
-    const tab = await this.foreground();
     await Promise.all([
       this.schedule(state),
       this.updateAction(timer),
       !["break_due", "break_active"].includes(timer.status)
         ? this.content.hideSurface()
         : undefined,
-      this.content.enabled && tab?.id !== undefined
-        ? this.content.setPauseReportingOnTab(
-            tab.id,
-            settings.smartInterruptionEnabled &&
-              timer.status === "waiting_for_pause" &&
-              timer.holdReason === "Waiting for a pause",
-          )
-        : undefined,
+      this.syncReporting(timer.status === "waiting_for_pause"),
     ]);
+  }
+
+  private async syncReporting(enabled: boolean) {
+    const previous = this.reportingTab;
+    const next = enabled && this.content.enabled ? (await this.foreground())?.id : undefined;
+    if (previous === next) return;
+    this.reportingTab = next;
+    if (previous !== undefined) await this.content.setPauseReportingOnTab(previous, false);
+    if (next !== undefined) await this.content.setPauseReportingOnTab(next, true);
   }
 
   private async updateAction(timer: TimerState) {
     const due = ["break_due", "waiting_for_pause"].includes(timer.status);
     const badge =
-      timer.status === "paused" ? "II" : due ? "Rest" : timer.status === "break_active" ? "•" : "";
+      timer.status === "paused"
+        ? "II"
+        : timer.status === "waiting_for_pause" && timer.holdReason !== "Toolbar reminder"
+          ? "…"
+          : due
+            ? "Rest"
+            : timer.status === "break_active"
+              ? "•"
+              : "";
     const label =
       timer.holdReason ??
       (timer.status === "paused"
@@ -478,10 +565,13 @@ export class BlinkBreakController {
           : timer.status === "break_active"
             ? "Break in progress"
             : "");
+    const key = badge + ":" + label;
+    if (this.actionLabel === key) return;
     await Promise.all([
       chrome.action.setBadgeText({ text: badge }),
       chrome.action.setBadgeBackgroundColor({ color: "#563fa5" }),
       chrome.action.setTitle({ title: label ? "BlinkBreak · " + label : "BlinkBreak" }),
     ]);
+    this.actionLabel = key;
   }
 }

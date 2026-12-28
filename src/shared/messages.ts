@@ -3,6 +3,7 @@ import type { ActivitySnapshot, AppSnapshot, DiagnosticSummary, UserSettings } f
 export type ExtensionRequest =
   | { type: "GET_APP_STATE" }
   | { type: "GET_DIAGNOSTICS" }
+  | { type: "GET_MUSIC" }
   | { type: "CONTENT_HELLO"; instanceId: string }
   | { type: "UPDATE_SETTINGS"; patch: Partial<UserSettings> }
   | { type: "SYNC_SITE_ACCESS" }
@@ -14,7 +15,7 @@ export type ExtensionRequest =
   | { type: "START_BREAK" }
   | { type: "COMPLETE_BREAK"; elapsedSeconds: number }
   | { type: "DEFER_BREAK"; minutes: number }
-  | { type: "ACTIVITY_UPDATE"; snapshot: ActivitySnapshot }
+  | { type: "ACTIVITY_UPDATE" }
   | { type: "GET_ACTIVITY_SNAPSHOT" };
 
 export interface PageInfo {
@@ -27,6 +28,7 @@ export type BackgroundResponse =
       ok: true;
       state?: AppSnapshot;
       page?: PageInfo;
+      music?: string;
       diagnostics?: DiagnosticSummary;
       trackingEnabled?: boolean;
       reportingEnabled?: boolean;
@@ -35,6 +37,7 @@ export type BackgroundResponse =
 
 export type ContentCommand =
   | { type: "PING_CONTENT" }
+  | { type: "CHECK_CALL" }
   | { type: "SHOW_REMINDER"; state: AppSnapshot }
   | { type: "SHOW_ACTIVE_BREAK"; state: AppSnapshot }
   | { type: "SET_ACTIVITY_TRACKING"; enabled: boolean }
@@ -69,6 +72,7 @@ export function isExtensionRequest(value: unknown): value is ExtensionRequest {
   if (!isRecord(value) || typeof value.type !== "string") return false;
   switch (value.type) {
     case "GET_APP_STATE":
+    case "GET_MUSIC":
     case "GET_DIAGNOSTICS":
     case "SKIP_BREAK":
     case "RESUME_TIMER":
@@ -102,7 +106,7 @@ export function isExtensionRequest(value: unknown): value is ExtensionRequest {
         value.elapsedSeconds <= 300
       );
     case "ACTIVITY_UPDATE":
-      return isActivitySnapshot(value.snapshot);
+      return true;
     default:
       return false;
   }

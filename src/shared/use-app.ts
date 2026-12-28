@@ -38,7 +38,11 @@ export function useApp() {
         else setError("Couldn’t connect to BlinkBreak. Reload the extension and try again.");
       });
     };
-    const change = () => reload();
+    // The page refreshes on focus. Hidden settings pages need no reads
+    // when the minute sample changes storage.
+    const change = () => {
+      if (!document.hidden) reload();
+    };
     if (!globalThis.chrome?.storage) {
       retry = window.setTimeout(
         () => setError("Open this page from the installed BlinkBreak extension."),

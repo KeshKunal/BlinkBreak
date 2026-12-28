@@ -29,7 +29,8 @@ async function readAppSnapshot(now: number): Promise<{
   for (let i = 6; i > 0; i--) {
     const date = new Date(now);
     date.setDate(date.getDate() - i);
-    const entry = [stored.stats, ...past].find((row) => row?.date === localDateKey(date));
+    const key = localDateKey(date);
+    const entry = [stored.stats, ...past].find((row) => row?.date === key);
     if (entry) history.push(sanitizeStats(entry, date));
   }
   return { state: { settings, timer, stats, history }, stored };

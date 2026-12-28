@@ -170,6 +170,12 @@ describe("timer engine", () => {
     expect(state.history?.[0].completed).toBe(1);
   });
 
+  it("does not deduct time already held while away", () => {
+    const away = { ...createDefaultTimer(now), presenceState: "absent" as const };
+    const paused = transitionTimer(away, { type: "PAUSE" }, DEFAULT_SETTINGS, now + 30000);
+    expect(paused.remainingWhenPausedMs).toBe(away.exposureGoalMs);
+  });
+
   it("preserves paused state across recovery", () => {
     const paused = transitionTimer(
       createDefaultTimer(now, DEFAULT_SETTINGS),

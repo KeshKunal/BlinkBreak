@@ -25,6 +25,16 @@ afterEach(() => {
 });
 
 describe("activity reporting", () => {
+  it("recognizes calls in otherwise interruptible chat pages", () => {
+    const tracker = new ActivityTracker();
+    const control = document.createElement("button");
+    control.setAttribute("aria-label", "Leave huddle");
+    document.body.append(control);
+    expect(tracker.snapshot().isHighPrioritySite).toBe(true);
+    control.remove();
+    expect(tracker.snapshot().isHighPrioritySite).toBe(false);
+  });
+
   it("keeps ordinary page activity local", () => {
     const tracker = new ActivityTracker();
     tracker.start();
@@ -45,11 +55,24 @@ describe("activity reporting", () => {
     vi.advanceTimersByTime(1);
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
-    expect(sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "ACTIVITY_UPDATE" }),
-    );
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "ACTIVITY_UPDATE" }));
     vi.advanceTimersByTime(60_000);
     expect(sendMessage).toHaveBeenCalledTimes(1);
+    tracker.stop();
+  });
+
+  it("uses one pending timer for sustained input and signals once without a DOM snapshot", () => {
+    const tracker = new ActivityTracker();
+    tracker.start();
+    tracker.setReportingEnabled(true);
+    const snapshot = vi.spyOn(tracker, "snapshot");
+    const schedule = vi.spyOn(window, "setTimeout");
+    for (let i = 0; i < 300; i++) document.dispatchEvent(new KeyboardEvent("keydown"));
+    expect(schedule).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(15500);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(sendMessage).toHaveBeenCalledWith({ type: "ACTIVITY_UPDATE" });
     tracker.stop();
   });
 

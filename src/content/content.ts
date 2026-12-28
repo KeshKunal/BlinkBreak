@@ -1,5 +1,6 @@
 import { isQuietSite } from "../shared/routine";
-import { ActivityTracker } from "./activity-tracker";
+import { playbackTarget } from "./playback";
+import { ActivityTracker, hasActiveCall } from "./activity-tracker";
 import { BreakSurface } from "./break-surface";
 import {
   hasExtensionContext,
@@ -39,10 +40,8 @@ document.getElementById("blinkbreak-break-surface")?.remove();
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-  const setTracking = (enabled: boolean): void => {
-    if (enabled === tracking) return;
-    tracking = enabled;
-    if (enabled) {
+  const syncVisibility = (): void => {
+    if (tracking && !document.hidden) {
       tracker.start();
       tracker.setReportingEnabled(reportingRequested);
     } else {
@@ -50,9 +49,14 @@ document.getElementById("blinkbreak-break-surface")?.remove();
     }
   };
 
+  const setTracking = (enabled: boolean) => {
+    tracking = enabled;
+    syncVisibility();
+  };
+
   const setReporting = (enabled: boolean): void => {
     reportingRequested = enabled;
-    tracker.setReportingEnabled(tracking && reportingRequested);
+    tracker.setReportingEnabled(tracking && !document.hidden && reportingRequested);
   };
 
   /** Apply the full sync state received from CONTENT_HELLO response. */
@@ -71,6 +75,8 @@ document.getElementById("blinkbreak-break-surface")?.remove();
   ): boolean | undefined => {
     if (message?.type === "PING_CONTENT") {
       sendResponse({ ready: true });
+    } else if (message?.type === "CHECK_CALL") {
+      sendResponse(hasActiveCall());
     } else if (message?.type === "GET_ACTIVITY_SNAPSHOT") {
       sendResponse(tracker.snapshot());
     } else if (
@@ -78,16 +84,28 @@ document.getElementById("blinkbreak-break-surface")?.remove();
       message.state
     ) {
       const snapshot = tracker.snapshot();
+      const video =
+        message.state.settings.pauseVideo && snapshot.canPauseVideo ? playbackTarget() : undefined;
       const allowed =
         snapshot.pageVisible &&
         !snapshot.isHighPrioritySite &&
-        !snapshot.mediaPlaying &&
-        !snapshot.fullscreen &&
+        !snapshot.sensitive &&
+        (Boolean(video) ||
+          breakSurface.videoPaused ||
+          (!snapshot.mediaPlaying && !snapshot.fullscreen)) &&
         !isQuietSite(location.href, message.state.settings);
-      if (!allowed) breakSurface.hide();
-      else if (message.type === "SHOW_ACTIVE_BREAK") breakSurface.showActive(message.state);
-      else breakSurface.showReminder(message.state);
-      sendResponse(allowed);
+      try {
+        if (!allowed) breakSurface.hide();
+        else if (message.type === "SHOW_ACTIVE_BREAK")
+          breakSurface.showActive(message.state, video);
+        else breakSurface.showReminder(message.state);
+      } catch {
+        // A navigation or fullscreen transition can invalidate the target.
+        breakSurface.hide();
+        sendResponse(false);
+        return;
+      }
+      sendResponse(allowed && breakSurface.visible);
     } else if (message?.type === "HIDE_BREAK_UI") {
       breakSurface.hide();
     } else if (message?.type === "SET_ACTIVITY_TRACKING" && typeof message.enabled === "boolean") {
@@ -98,21 +116,49 @@ document.getElementById("blinkbreak-break-surface")?.remove();
     return undefined;
   };
 
-  const onContextChange = () => {
-    if (!breakSurface.visible) return;
-    if (document.hidden || document.fullscreenElement || tracker.snapshot().mediaPlaying)
-      breakSurface.hide();
+  const onContextChange = (event: Event) => {
+    if (
+      event.type === "focusout" &&
+      (!(event.target instanceof Element) ||
+        !event.target.matches(
+          'input[type=password], input[autocomplete*="cc-"], input[autocomplete="one-time-code"]',
+        ))
+    )
+      return;
+    if (!reportingRequested && !breakSurface.visible) return;
+    if (breakSurface.visible && event.type !== "pause" && event.type !== "ended") {
+      const s = tracker.snapshot();
+      if (
+        document.hidden ||
+        s.isHighPrioritySite ||
+        s.sensitive ||
+        ((s.fullscreen || s.mediaPlaying) && !s.canPauseVideo && !breakSurface.videoPaused)
+      )
+        breakSurface.hide();
+    }
+    if (reportingRequested && document.hasFocus() && !document.hidden && hasExtensionContext())
+      void sendRequest({ type: "ACTIVITY_UPDATE" }).catch(() => null);
   };
-  document.addEventListener("visibilitychange", onContextChange);
-  document.addEventListener("fullscreenchange", onContextChange);
-  document.addEventListener("playing", onContextChange, true);
+  const events = new AbortController();
+  const { signal } = events;
+  document.addEventListener("visibilitychange", syncVisibility, { signal, capture: true });
+  window.addEventListener("focus", onContextChange, { signal });
+  for (const type of [
+    "focusout",
+    "visibilitychange",
+    "fullscreenchange",
+    "playing",
+    "pause",
+    "ended",
+    "leavepictureinpicture",
+    "enterpictureinpicture",
+  ])
+    document.addEventListener(type, onContextChange, { capture: true, signal });
   const registration: ContentRegistration = {
     dispose: () => {
       if (disposed) return;
       disposed = true;
-      document.removeEventListener("visibilitychange", onContextChange);
-      document.removeEventListener("fullscreenchange", onContextChange);
-      document.removeEventListener("playing", onContextChange, true);
+      events.abort();
       tracker.stop();
       breakSurface.hide();
       try {
@@ -170,5 +216,14 @@ document.getElementById("blinkbreak-break-surface")?.remove();
       });
   };
 
-  hello();
+  // Background tabs keep the message listener for call checks. Defer the
+  // worker handshake and input tracking until this document is visible.
+  if (document.hidden) {
+    const onVisible = () => {
+      if (document.hidden) return;
+      document.removeEventListener("visibilitychange", onVisible);
+      hello();
+    };
+    document.addEventListener("visibilitychange", onVisible, { signal });
+  } else hello();
 }

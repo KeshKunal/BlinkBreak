@@ -14,7 +14,7 @@
 
 ## Comparable products
 
-[LookAway](https://lookaway.com/) offers advance notice and postponement during calls, video and focused work. BlinkBreak uses a corner prompt that leaves the page usable until the person chooses to start.
+[LookAway](https://lookaway.com/) offers advance notice and postponement during calls, video and focused work. BlinkBreak offers an optional corner prompt. Its automatic mode distinguishes on-demand video that can pause from detected calls and live events that should continue.
 
 [BreakTimer](https://breaktimer.app/) supports work hours and quick snoozing. BlinkBreak includes local working hours, overnight shifts and time-limited pauses that resume themselves.
 

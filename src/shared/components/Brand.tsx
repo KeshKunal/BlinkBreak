@@ -1,7 +1,7 @@
 export function Brand() {
   return (
     <div className="brand">
-      <img width="32" height="32" alt="" src="/icons/logo.png" />
+      <img width="32" height="32" alt="" src="/icons/icon-128.png" />
       BlinkBreak
     </div>
   );

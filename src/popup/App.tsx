@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useEffectEvent, useState } from "react";
 import {
   BellOff,
   Bell,
@@ -22,6 +22,9 @@ import {
 import { Brand, Loading } from "../shared/components/Brand";
 import { useApp } from "../shared/use-app";
 import { clock, duration, onSchedule, isQuietSite } from "../shared/routine";
+import { ACTIVITY_WAIT_MS } from "../shared/heuristics";
+import { spaceToEnd } from "../shared/space-shortcut";
+import { playMusic } from "../shared/music";
 import { chime } from "../shared/chime";
 import { sendRequest } from "../shared/messages";
 import type { AppSnapshot } from "../shared/types";
@@ -35,7 +38,7 @@ export function App() {
   const [menu, setMenu] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const id = window.setInterval(() => setNow(Date.now()), 500);
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
   useEffect(() => {
@@ -65,19 +68,32 @@ export function App() {
     : active
       ? (t.activeBreakStartedAt ?? now) + (t.activeDuration ?? s.breakDurationSeconds) * 1000 - now
       : t.nextBreakDueAt - (held ? t.exposureLastSampledAt : now);
-  const heading = active
-    ? "Rest your eyes"
-    : paused
-      ? "Timer paused"
-      : quiet
-        ? "Outside work hours"
-        : due
-          ? "Time for a break"
-          : t.status === "deferred"
-            ? "Snoozed for"
-            : held
-              ? "Timer on hold"
-              : "Next break in";
+  const grace =
+    t.status === "waiting_for_pause" &&
+    t.holdReason === "Waiting for a pause" &&
+    t.maxDeferralStartedAt !== null
+      ? t.maxDeferralStartedAt + ACTIVITY_WAIT_MS[s.sensitivity] - now
+      : null;
+  const heading =
+    grace !== null && grace > 0
+      ? s.promptFirst
+        ? "Reminder within"
+        : "Break within"
+      : active
+        ? "Rest your eyes"
+        : paused
+          ? "Timer paused"
+          : quiet
+            ? "Outside work hours"
+            : due
+              ? t.status === "waiting_for_pause" && t.holdReason !== "Toolbar reminder"
+                ? "Waiting to start"
+                : "Time for a break"
+              : t.status === "deferred"
+                ? "Snoozed for"
+                : held
+                  ? "Timer on hold"
+                  : "Next break in";
   const host = page?.host ?? "";
   const muted = isQuietSite(host, s);
   const toggleSite = () =>
@@ -90,13 +106,17 @@ export function App() {
         new Date(t.resumeAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
       : paused
         ? "Paused until you resume"
-        : t.holdReason ||
-          page?.reason ||
-          (!access
-            ? "Toolbar only · Enable page reminders"
-            : s.smartInterruptionEnabled
-              ? "Smart timing on"
-              : "Fixed timing");
+        : t.holdReason === "Toolbar reminder"
+          ? access
+            ? "Toolbar only on this page"
+            : "Enable on-page reminders"
+          : t.holdReason ||
+            page?.reason ||
+            (!access
+              ? "Toolbar only · Enable page reminders"
+              : s.smartInterruptionEnabled
+                ? "Smart timing on"
+                : "Fixed timing");
   const StatusIcon =
     paused || quiet ? Moon : !access ? Pin : s.smartInterruptionEnabled ? Sparkles : Timer;
   const openSound = () => {
@@ -144,12 +164,22 @@ export function App() {
       </header>
       <section className="lake vista" aria-label={heading}>
         <h1>{heading}</h1>
-        <strong role="timer" className={due ? "ready" : ""}>
-          {due ? "Ready" : clock(left)}
+        <strong role="timer" className={due && !grace ? "ready" : ""}>
+          {grace !== null && grace > 0
+            ? clock(grace)
+            : due
+              ? t.status === "waiting_for_pause" && t.holdReason !== "Toolbar reminder"
+                ? "On hold"
+                : "Ready"
+              : clock(left)}
         </strong>
       </section>
       {active ? (
-        <Active state={state} act={act} />
+        <Active
+          state={state}
+          act={act}
+          toolbarOnly={!access || page?.reason === "Toolbar only on this page"}
+        />
       ) : (
         <>
           <div className="actions">
@@ -269,12 +299,21 @@ export function App() {
 
 function Active({
   state: { timer, settings },
+  toolbarOnly,
   act,
 }: {
   state: AppSnapshot;
+  toolbarOnly: boolean;
   act: ReturnType<typeof useApp>["act"];
 }) {
   const seconds = timer.activeDuration ?? settings.breakDurationSeconds;
+  const [music, setMusic] = useState(settings.musicEnabled);
+  const endEarly = useEffectEvent(() => void act({ type: "SKIP_BREAK" }));
+  useEffect(() => spaceToEnd(() => endEarly()), []);
+  useEffect(() => {
+    if (!toolbarOnly || !music || timer.activeBreakStartedAt === null) return;
+    return playMusic(timer.activeBreakStartedAt + seconds * 1000, () => setMusic(false));
+  }, [toolbarOnly, music, timer.activeBreakStartedAt, seconds]);
   useEffect(() => {
     if (timer.activeBreakStartedAt === null) return;
     const id = window.setTimeout(
@@ -290,6 +329,11 @@ function Active({
     <section className="rest">
       <h2>Look into the distance.</h2>
       <p>Find something far away. Relax your shoulders and blink slowly.</p>
+      {toolbarOnly && (
+        <button className="link" aria-pressed={music} onClick={() => setMusic(!music)}>
+          <AudioLines /> {music ? "Mute music" : "Play music"}
+        </button>
+      )}
       {settings.soundEnabled && (
         <small>
           <AudioLines /> End chime on
@@ -305,7 +349,12 @@ function Active({
           <AlarmClock />
           Snooze {settings.defaultDeferralMinutes}m
         </button>
-        <button className="link" onClick={() => void act({ type: "SKIP_BREAK" })}>
+        <button
+          className="link"
+          title="End early (Space)"
+          aria-keyshortcuts="Space"
+          onClick={() => void act({ type: "SKIP_BREAK" })}
+        >
           End early
         </button>
       </div>

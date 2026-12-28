@@ -350,8 +350,7 @@
   flex: 1;
 }
 .numbers small,
-.numbers strong,
-.preview strong {
+.numbers strong {
   display: block;
 }
 .numbers small {
@@ -386,36 +385,6 @@
 }
 .bars div:last-child span {
   background: var(--accent);
-}
-.preview {
-  border: none;
-  border-radius: 22px;
-  text-align: center;
-  padding: 0 0 26px;
-  width: min(94vw, 460px);
-  background: var(--card);
-  color: var(--ink);
-}
-.preview::backdrop {
-  background: #150e32b8;
-  backdrop-filter: blur(8px);
-}
-.preview .lake {
-  height: 170px;
-  background-position: center 78%;
-  margin-bottom: 22px;
-}
-.preview h2 {
-  font-size: 26px;
-  margin: 6px auto;
-}
-.preview p {
-  max-width: 310px;
-  margin: 0 auto;
-}
-.preview strong {
-  font-size: 30px;
-  margin: 18px auto;
 }
 @media (max-width: 960px) {
   .settings {

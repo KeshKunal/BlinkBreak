@@ -64,6 +64,53 @@ describe("break surface rendering", () => {
     surface.hide();
   });
 
+  it("only accepts a fresh, unmodified Space during a break", async () => {
+    const surface = new BreakSurface();
+    const press = (extra: KeyboardEventInit = {}) => {
+      for (const type of ["keydown", "keyup"]) {
+        window.dispatchEvent(
+          new KeyboardEvent(type, { key: " ", code: "Space", cancelable: true, ...extra }),
+        );
+      }
+    };
+    surface.showReminder(activeState());
+    press();
+    surface.showActive(activeState());
+    press({ repeat: true });
+    press({ ctrlKey: true });
+    press({ isComposing: true });
+    expect(sendMessage).not.toHaveBeenCalled();
+    press();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sendMessage).toHaveBeenCalledWith({ type: "SKIP_BREAK" });
+    expect(surface.visible).toBe(false);
+    press();
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not turn a space between words into an unintended skip", async () => {
+    const editor = document.createElement("textarea");
+    document.body.append(editor);
+    editor.focus();
+    const surface = new BreakSurface();
+    surface.showActive(activeState());
+    const key = (key: string) => {
+      for (const type of ["keydown", "keyup"])
+        window.dispatchEvent(new KeyboardEvent(type, { key }));
+    };
+    key(" ");
+    vi.advanceTimersByTime(400);
+    key("x");
+    key(" ");
+    expect(sendMessage).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(400);
+    key(" ");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sendMessage).toHaveBeenCalledWith({ type: "SKIP_BREAK" });
+    expect(document.activeElement).toBe(editor);
+    editor.remove();
+  });
+
   it("stops timer and animation work while the page is hidden", () => {
     const surface = new BreakSurface();
     surface.showActive(activeState());
@@ -104,9 +151,7 @@ describe("break surface rendering", () => {
     surface.showActive(activeState());
     await vi.advanceTimersByTimeAsync(DEFAULT_SETTINGS.breakDurationSeconds * 1_000);
 
-    expect(sendMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ type: "COMPLETE_BREAK" }),
-    );
+    expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "COMPLETE_BREAK" }));
     expect(document.getElementById("blinkbreak-break-surface")).not.toBeNull();
 
     await vi.advanceTimersByTimeAsync(1_499);

@@ -54,6 +54,7 @@ export function detectPresence(
 
     // Check for passive reading (visible and focused, even if no direct interaction)
     if (snapshot.pageVisible && snapshot.windowFocused) {
+      if (snapshot.canPauseVideo) return "present";
       if (timeSinceInteraction < ABSENCE_THRESHOLD_MS + PASSIVE_READING_EXTENSION_MS) {
         return "present";
       }
